@@ -29,6 +29,9 @@ namespace Fangcun
         private readonly Fence _fence;
         private FenceItem? _dragItem;
         private int _insertIndex = -1;           // 拖拽时实时算出的插入位置（0..Count），供 Drop 使用
+        private bool _dragging;                  // 正在拖条目：抑制悬停提示，避免提示浮层遮挡插入指示线
+        private bool _userSizing;                // 用户正拖着窗口边缘缩放（WM_ENTERSIZEMOVE..EXITSIZEMOVE）
+        private double _sizingDpiScale = 1.0;    // 开始缩放时的 DPI 比例，用于识别"拖拽途中跨了不同缩放的屏"
         private Point _dragStart;
         private int _anchorIndex = -1;   // Shift 多选的锚点
         private bool _suppressClear;      // 点击发生在条目上时抑制“点空白处清空选区”
@@ -83,9 +86,15 @@ namespace Fangcun
             Left = _fence.X;
             Top = _fence.Y;
             Width = _fence.Width;
-            Height = _fence.Height;
 
-            _normalHeight = _fence.Collapsed ? 320 : _fence.Height;
+            // 折叠前高度单独持久化（NormalHeight）：折叠只把窗口缩到 40，不覆盖用户设定的高度。
+            // 旧配置没有 NormalHeight，或 Height 被折叠态污染成 40 时，退回默认 320。
+            _normalHeight = _fence.Collapsed
+                ? (_fence.NormalHeight > 80 ? _fence.NormalHeight : 320)
+                : (_fence.Height > 80 ? _fence.Height : 320);
+            _fence.NormalHeight = _normalHeight;
+            Height = _fence.Collapsed ? 40 : _normalHeight;
+            if (!_fence.Collapsed) _fence.Height = _normalHeight;
             Scroller.Visibility = _fence.Collapsed ? Visibility.Collapsed : Visibility.Visible;
             _fence.PropertyChanged += (_, e) =>
             {
@@ -94,6 +103,8 @@ namespace Fangcun
                 else if (e.PropertyName == nameof(Fence.Overflow))
                     ApplyOverflowMode();
             };
+            // 旧配置迁移：快捷方式条目补上解析目标、显示名去掉 .lnk（启动后随 App.Save() 落盘，只跑一次）
+            foreach (var it in _fence.Items) NormalizeItem(it);
             ApplyOverflowMode();
 
             // 随桌面自适应：勾选/取消时实时覆盖或还原背景；监听系统壁纸变更自动刷新
@@ -112,12 +123,18 @@ namespace Fangcun
             SizeChanged += (_, _) =>
             {
                 _titleBarHeight = Math.Max(26, TitleBar.ActualHeight);
-                _fence.Width = ActualWidth;
-                _fence.Height = ActualHeight;
+                // 尺寸只认「用户手动拖拽缩放」：拖拽由 WM_ENTERSIZEMOVE/EXITSIZEMOVE 标记。
+                // 跨 DPI 显示器移动（Per-Monitor V2 会按物理尺寸守恒重算窗口）、改缩放、分辨率变更、
+                // 拔插屏幕时系统夹取窗口，都会走到这里——若无条件回写配置，用户设定值就被系统悄悄改掉了，
+                // 这正是「围栏大小自己变」的主因。折叠态同理：40px 是临时高度，不算用户设定。
+                if (_userSizing && !_fence.Collapsed)
+                {
+                    _fence.Width = ActualWidth;
+                    _fence.Height = ActualHeight;
+                }
                 ApplyClip();
                 // 省略模式：布局/尺寸变化后刷新右下角截断计数角标
                 if (_fence.Overflow == OverflowMode.Ellipsis) RefreshBadge();
-                Save();
                 // 自适应开启时，缩放围栏后延迟重算，使背景随所在桌面区域变化（缺陷2）
                 if (_fence.Style.UseWallpaperTint) { _tintDebounce.Stop(); _tintDebounce.Start(); }
             };
@@ -177,8 +194,10 @@ namespace Fangcun
         }
 
         // ---------- 跨显示器记忆（副屏拔插后还原位置）----------
-        // 更新记忆：仅当「记住的显示器当前仍在场」时才写 ScreenId/RelX/RelY。
-        // 副屏拔掉后窗口被系统挪到主屏，此时不覆盖记忆，确保插回时还原。
+        // 两套位置各记一份、互不覆盖：
+        //   主记忆 ScreenId/RelX/RelY        —— 围栏"应该待在哪块屏、屏上哪个位置"（副屏在场时用它）
+        //   兜底记忆 FallbackScreenId/RelX/Y —— 主记忆的屏不在场时，停放在当前屏（通常是主屏）的位置
+        // 这样副屏拔掉后摆在主屏的位置被记住，重插副屏仍回副屏，再次拔掉又回到那个主屏位置。
         private void UpdateScreenMemory()
         {
             try
@@ -190,20 +209,50 @@ namespace Fangcun
                     (int)(Left + Math.Max(ActualWidth, 1) / 2),
                     (int)(Top + Math.Max(ActualHeight, 1) / 2));
                 var cur = System.Windows.Forms.Screen.FromPoint(center);
+                var wa = cur.WorkingArea;
+                double relX = Left - wa.Left, relY = Top - wa.Top;
+
                 bool rememberedPresent = !string.IsNullOrEmpty(_fence.ScreenId)
                     && System.Windows.Forms.Screen.AllScreens.Any(s => s.DeviceName == _fence.ScreenId);
-                if (!rememberedPresent && !string.IsNullOrEmpty(_fence.ScreenId))
+
+                // ① 主记忆的屏在场，且窗口就在它上面 → 更新主记忆
+                if (rememberedPresent && _fence.ScreenId == cur.DeviceName)
                 {
-                    Log($"UpdateScreenMemory: 记住的显示器({_fence.ScreenId})不在场，保留原记忆不覆盖（当前在 {cur.DeviceName}）");
-                    return; // 记住的显示器不在（被拔掉）→ 当前在主屏是系统兜底，保留原记忆
+                    _fence.RelX = relX;
+                    _fence.RelY = relY;
+                    return;
                 }
-                var wa = cur.WorkingArea;
-                string oldId = _fence.ScreenId ?? "";
-                _fence.ScreenId = cur.DeviceName;
-                _fence.RelX = Left - wa.Left;
-                _fence.RelY = Top - wa.Top;
-                if (oldId != _fence.ScreenId)
-                    Log($"UpdateScreenMemory: ScreenId {oldId} -> {_fence.ScreenId} (RelX={_fence.RelX:0}, RelY={_fence.RelY:0})");
+
+                // ② 主记忆的屏在场，且【用户正拖着围栏】跨到别的屏 → 主动换屏：改写主记忆，兜底记忆作废。
+                //    必须限定 _userSizing：副屏刚插回时，系统会先把窗口留在主屏、随后才由 DisplaySettingsChanged
+                //    还原回副屏；若这里不加限定，那一瞬间会被误判成"用户换屏"，把主记忆改写成主屏并清掉兜底位，
+                //    结果是副屏插回后不回去、下次启动也跑去主屏。
+                if (rememberedPresent && _userSizing)
+                {
+                    string oldId = _fence.ScreenId ?? "";
+                    _fence.ScreenId = cur.DeviceName;
+                    _fence.RelX = relX;
+                    _fence.RelY = relY;
+                    _fence.FallbackScreenId = null;
+                    _fence.FallbackRelX = 0;
+                    _fence.FallbackRelY = 0;
+                    Log($"UpdateScreenMemory: 换屏 {oldId} -> {_fence.ScreenId} (RelX={relX:0}, RelY={relY:0})");
+                    return;
+                }
+
+                // ③ 主记忆的屏不在场（副屏被拔）：此刻在主屏只是系统兜底，绝不覆盖主记忆，
+                //    改为写兜底记忆——下次副屏仍不在时就能回到用户摆好的这个位置。
+                _fence.FallbackScreenId = cur.DeviceName;
+                _fence.FallbackRelX = relX;
+                _fence.FallbackRelY = relY;
+
+                // 老配置没有主记忆：顺手把当前位置记成主记忆
+                if (string.IsNullOrEmpty(_fence.ScreenId))
+                {
+                    _fence.ScreenId = cur.DeviceName;
+                    _fence.RelX = relX;
+                    _fence.RelY = relY;
+                }
             }
             catch (Exception ex)
             {
@@ -211,28 +260,57 @@ namespace Fangcun
             }
         }
 
-        // 显示器配置变化（拔/插副屏）：记住的显示器重新出现则还原到其相对位置；仍不在则不动（已在主屏兜底）。
+        // 显示器配置变化（拔/插副屏）：
+        //   记忆的显示器重新出现 → 还原到它的相对位置；
+        //   记忆的显示器仍不在、而窗口被系统甩到所有屏幕之外 → 用兜底记忆救回来（其余情况交给系统/用户拖动）。
         private void SystemEvents_DisplaySettingsChanged(object? sender, EventArgs e)
         {
             try
             {
-                if (string.IsNullOrEmpty(_fence.ScreenId)) return;
-                var scr = System.Windows.Forms.Screen.AllScreens.FirstOrDefault(s => s.DeviceName == _fence.ScreenId);
-                if (scr == null) return; // 记住的显示器仍不在 → 保持主屏兜底位置，不移动
-                var wa = scr.WorkingArea;
-                Left = wa.Left + _fence.RelX;
-                Top = wa.Top + _fence.RelY;
-                if (Left < wa.Left) Left = wa.Left + 8;
-                if (Top < wa.Top) Top = wa.Top + 8;
-                if (Left + Width > wa.Right) Left = wa.Right - Width - 8;
-                if (Top + Height > wa.Bottom) Top = wa.Bottom - Height - 8;
-                _fence.X = Left;
-                _fence.Y = Top;
-                Save();
-                // 自适应开启时，跨屏移动后重算背景
-                if (_fence.Style.UseWallpaperTint) { _tintDebounce.Stop(); _tintDebounce.Start(); }
+                if (!string.IsNullOrEmpty(_fence.ScreenId))
+                {
+                    var scr = System.Windows.Forms.Screen.AllScreens.FirstOrDefault(s => s.DeviceName == _fence.ScreenId);
+                    if (scr != null)
+                    {
+                        PlaceRelative(scr, _fence.RelX, _fence.RelY);
+                        return;
+                    }
+                }
+                if (IsOffAllScreens() && !string.IsNullOrEmpty(_fence.FallbackScreenId))
+                {
+                    var fb = System.Windows.Forms.Screen.AllScreens.FirstOrDefault(s => s.DeviceName == _fence.FallbackScreenId);
+                    if (fb != null) PlaceRelative(fb, _fence.FallbackRelX, _fence.FallbackRelY);
+                }
             }
             catch { }
+        }
+
+        // 按「某显示器工作区左上角 + 相对偏移」摆放，并夹回该工作区内
+        private void PlaceRelative(System.Windows.Forms.Screen scr, double relX, double relY)
+        {
+            var wa = scr.WorkingArea;
+            Left = wa.Left + relX;
+            Top = wa.Top + relY;
+            if (Left < wa.Left) Left = wa.Left + 8;
+            if (Top < wa.Top) Top = wa.Top + 8;
+            if (Left + Width > wa.Right) Left = wa.Right - Width - 8;
+            if (Top + Height > wa.Bottom) Top = wa.Bottom - Height - 8;
+            _fence.X = Left;
+            _fence.Y = Top;
+            Save();
+            // 自适应开启时，跨屏移动后重算背景
+            if (_fence.Style.UseWallpaperTint) { _tintDebounce.Stop(); _tintDebounce.Start(); }
+        }
+
+        // 窗口是否已经落在所有显示器的工作区之外（拔屏后系统没搬或搬歪的场景）
+        private bool IsOffAllScreens()
+        {
+            var rect = new System.Drawing.Rectangle(
+                (int)Left, (int)Top,
+                Math.Max((int)ActualWidth, 1), Math.Max((int)ActualHeight, 1));
+            foreach (var s in System.Windows.Forms.Screen.AllScreens)
+                if (System.Drawing.Rectangle.Intersect(rect, s.WorkingArea).Width > 0) return false;
+            return true;
         }
 
         // ---------- 层叠模式（置底 / 置顶 / 窗口）----------
@@ -382,7 +460,7 @@ namespace Fangcun
                 {
                     _fence.Items.Clear();
                     foreach (var p in files)
-                        _fence.Items.Add(new FenceItem { Path = p, DisplayName = Path.GetFileName(p) ?? p });
+                        _fence.Items.Add(CreateItem(p));
                     Reindex(); Save(); ScheduleBadgeUpdate();
                 });
             }
@@ -398,7 +476,7 @@ namespace Fangcun
             Dispatcher.Invoke(() =>
             {
                 if (_fence.Items.Any(x => x.Path.Equals(path, StringComparison.OrdinalIgnoreCase))) return;
-                _fence.Items.Add(new FenceItem { Path = path, DisplayName = Path.GetFileName(path) ?? path });
+                _fence.Items.Add(CreateItem(path));
                 Reindex(); Save(); ScheduleBadgeUpdate();
             });
         }
@@ -420,12 +498,14 @@ namespace Fangcun
                 if (it != null)
                 {
                     it.Path = newPath;
-                    it.DisplayName = Path.GetFileName(newPath) ?? newPath;
+                    var fresh = CreateItem(newPath);      // 重新解析目标（.lnk 可能被换成了别的程序）
+                    it.TargetPath = fresh.TargetPath;
+                    it.DisplayName = fresh.DisplayName;
                     Save(); ScheduleBadgeUpdate();
                 }
                 else if (MatchesFilter(newPath))   // 重命名后也匹配筛选：当作新增处理
                 {
-                    _fence.Items.Add(new FenceItem { Path = newPath, DisplayName = Path.GetFileName(newPath) ?? newPath });
+                    _fence.Items.Add(CreateItem(newPath));
                     Reindex(); Save(); ScheduleBadgeUpdate();
                 }
             });
@@ -614,6 +694,30 @@ namespace Fangcun
         // ---------- WndProc 钩子：原生缩放 / 原生移动 / 双击重命名 ----------
         private IntPtr HwndHook(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
         {
+            // 用户拖拽缩放的生命周期：只有这段窗口内的尺寸变化才是"用户设定"，退出时落盘一次。
+            // 其余来源（跨 DPI 移动、系统夹取、分辨率变更）不落盘，避免"大小自己变"被写进配置。
+            if (msg == NativeMethods.WM_ENTERSIZEMOVE)
+            {
+                _userSizing = true;
+                _sizingDpiScale = VisualTreeHelper.GetDpi(this).DpiScaleX;
+            }
+            else if (msg == NativeMethods.WM_EXITSIZEMOVE)
+            {
+                // 拖拽途中若跨到了不同缩放的显示器，窗口尺寸会被 DPI 换算改写（物理尺寸守恒、DIP 尺寸变），
+                // 那不是用户的设定，不落盘；仅记录位置（位置由 LocationChanged 负责）。
+                double dpiNow = VisualTreeHelper.GetDpi(this).DpiScaleX;
+                bool sameDpi = Math.Abs(dpiNow - _sizingDpiScale) < 0.001;
+                if (_userSizing && sameDpi && !_fence.Collapsed && ActualWidth > 0 && ActualHeight > 0)
+                {
+                    _fence.Width = ActualWidth;
+                    _fence.Height = ActualHeight;
+                    _normalHeight = Math.Max(ActualHeight, 80);
+                    _fence.NormalHeight = _normalHeight;
+                    Save();
+                }
+                _userSizing = false;
+            }
+
             if (msg == NativeMethods.WM_NCHITTEST)
             {
                 int x = (short)(lParam.ToInt32() & 0xFFFF);
@@ -855,11 +959,33 @@ namespace Fangcun
         private void TruncBadge_Click(object sender, MouseButtonEventArgs e)
         {
             if (_fence.Overflow != OverflowMode.Ellipsis || _expanded) return;
+
+            // 高度上限必须按【围栏所在显示器】的工作区算：SystemParameters.WorkArea 是主屏的，
+            // 围栏在副屏时会把上限算错（副作用是"撑大后高度莫名其妙不对"）。同时把物理像素换算成 DIP。
+            double maxH;
+            try
+            {
+                var dpi = VisualTreeHelper.GetDpi(this);
+                var topCenter = PointToScreen(new Point(ActualWidth / 2, 0));
+                var scr = System.Windows.Forms.Screen.FromPoint(
+                    new System.Drawing.Point((int)topCenter.X, (int)topCenter.Y));
+                maxH = scr.WorkingArea.Bottom / dpi.DpiScaleY - Top - 8;
+            }
+            catch
+            {
+                maxH = SystemParameters.WorkArea.Bottom - Top;
+            }
+            if (maxH < 80) maxH = 80;   // 贴着屏幕底边时不至于算出负数
+
             double needed = 16 + TitleBar.ActualHeight + Scroller.ExtentHeight;
-            double maxH = SystemParameters.WorkArea.Height - Top;
-            double h = Math.Min(needed, Math.Max(_fence.Height, maxH));
+            double h = Math.Min(needed, maxH);
+            if (h <= ActualHeight + 0.5) return;   // 受工作区限制已经放不下更多：保持截断态，角标继续显示剩余数量
+
             Height = h;
             _fence.Height = h;
+            // 撑大后的高度就是用户此刻认可的高度：同步到折叠前高度，避免折叠再展开又缩回去
+            _normalHeight = h;
+            _fence.NormalHeight = h;
             _expanded = true;
             Save();
             RefreshBadge();
@@ -867,10 +993,36 @@ namespace Fangcun
         }
 
         // ---------- 条目增删/排序 ----------
+        // 建立条目：快捷方式解析出真实目标，供图标/定位/兜底打开使用。
+        // 路径仍保留 .lnk 本身——直达启动会带上快捷方式的参数与工作目录，带「以管理员身份运行」时也由 Shell 正常弹 UAC。
+        private static FenceItem CreateItem(string path)
+        {
+            string? target = null;
+            if (Fangcun.Xichuang.ShellOpen.IsShortcut(path))
+                target = Fangcun.Xichuang.ShellOpen.ResolveTarget(path);
+
+            string name = Path.GetFileName(path) ?? path;
+            // 快捷方式显示名去掉 .lnk 后缀（与资源管理器一致），图标取目标自身（无小箭头）
+            if (name.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase)) name = name[..^4];
+
+            return new FenceItem { Path = path, DisplayName = name, TargetPath = target };
+        }
+
+        // 旧配置迁移：补齐快捷方式的解析目标，并把显示名里的 .lnk 去掉
+        private static void NormalizeItem(FenceItem it)
+        {
+            if (!Fangcun.Xichuang.ShellOpen.IsShortcut(it.Path)) return;
+            if (string.IsNullOrEmpty(it.TargetPath))
+                it.TargetPath = Fangcun.Xichuang.ShellOpen.ResolveTarget(it.Path);
+            if (!string.IsNullOrEmpty(it.DisplayName)
+                && it.DisplayName.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase))
+                it.DisplayName = it.DisplayName[..^4];
+        }
+
         private void AddPaths(string[] paths)
         {
             foreach (var p in paths)
-                _fence.Items.Add(new FenceItem { Path = p, DisplayName = Path.GetFileName(p) ?? p });
+                _fence.Items.Add(CreateItem(p));
             Reindex();
             Save();
             ScheduleBadgeUpdate();
@@ -923,6 +1075,16 @@ namespace Fangcun
 
         private List<FenceItem> SelectedItems() => _fence.Items.Where(x => x.IsSelected).ToList();
 
+        // 悬停提示只展示完整文件名；拖拽中 / 省略占位格一律不弹，避免提示浮层盖住插入指示线或干扰落点判断。
+        // ToolTip 是 WS_EX_NOACTIVATE 的 Popup，靠鼠标事件触发，不要求窗口 Active、也不抢键盘焦点，
+        // 与围栏的 WS_EX_NOACTIVATE + MA_NOACTIVATE 设计互不干扰。
+        private void Item_ToolTipOpening(object sender, ToolTipEventArgs e)
+        {
+            if (_dragging) { e.Handled = true; return; }
+            if (sender is FrameworkElement fe && fe.DataContext is FenceItem it && it.IsEllipsis)
+                e.Handled = true;
+        }
+
         private void Item_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
         {
             if (e.ChangedButton != MouseButton.Left) return;
@@ -969,10 +1131,19 @@ namespace Fangcun
             if (set.Count == 1) data.SetData("fenceItem", set[0]);          // 单条：内部重排
             else data.SetData("fenceItems", set);                           // 多条：内部整体重排
             data.SetData(DataFormats.FileDrop, set.Select(x => x.Path).ToArray());
-            DragDrop.DoDragDrop(this, data, DragDropEffects.Copy);
-            // 拖拽结束（落定或被 Esc 取消）后兜底清除指示线；Drop 里也会清，这里覆盖取消场景
-            HideInsertionLine();
-            _insertIndex = -1;
+            // 拖拽期间关掉本条目的悬停提示：否则提示浮层会一直挂在光标旁，盖住插入指示线与落点。
+            _dragging = true;
+            var fe = sender as FrameworkElement;
+            if (fe != null) ToolTipService.SetIsEnabled(fe, false);
+            try { DragDrop.DoDragDrop(this, data, DragDropEffects.Copy); }
+            finally
+            {
+                _dragging = false;
+                if (fe != null) ToolTipService.SetIsEnabled(fe, true);
+                // 拖拽结束（落定或被 Esc 取消）后兜底清除指示线；Drop 里也会清，这里覆盖取消场景
+                HideInsertionLine();
+                _insertIndex = -1;
+            }
         }
 
         private void Item_PreviewMouseLeftButtonUp(object sender, MouseButtonEventArgs e)
@@ -1151,13 +1322,21 @@ namespace Fangcun
         {
             try
             {
-                if (string.IsNullOrEmpty(item.Path) || (!File.Exists(item.Path) && !Directory.Exists(item.Path)))
+                // 快捷方式本身被删/改名，但真实目标还在 → 直接打开目标，不让条目变成死链接
+                string path = item.Path;
+                if ((string.IsNullOrEmpty(path) || (!File.Exists(path) && !Directory.Exists(path)))
+                    && !string.IsNullOrEmpty(item.TargetPath)
+                    && (File.Exists(item.TargetPath) || Directory.Exists(item.TargetPath)))
+                    path = item.TargetPath!;
+
+                if (string.IsNullOrEmpty(path) || (!File.Exists(path) && !Directory.Exists(path)))
                 {
                     System.Windows.MessageBox.Show("找不到文件，原文件可能已被移动或重命名。",
                         "方寸", MessageBoxButton.OK, MessageBoxImage.Warning);
                     return;
                 }
-                Process.Start(new ProcessStartInfo(item.Path) { UseShellExecute = true });
+                // 快捷方式（.lnk）解析出真实目标直达启动；解析不出/带管理员标志时自动回退为原 .lnk
+                Fangcun.Xichuang.ShellOpen.Open(path);
             }
             catch (Exception)
             {
@@ -1183,7 +1362,11 @@ namespace Fangcun
             if (it == null || string.IsNullOrEmpty(it.Path)) return;
             try
             {
-                string p = it.Path;
+                // 快捷方式定位到真实目标更符合直觉；目标不在时回落到 .lnk 自身
+                string p = !string.IsNullOrEmpty(it.TargetPath)
+                           && (File.Exists(it.TargetPath) || Directory.Exists(it.TargetPath))
+                    ? it.TargetPath!
+                    : it.Path;
                 if (Directory.Exists(p))
                     Process.Start(new ProcessStartInfo("explorer.exe", $"\"{p}\"") { UseShellExecute = true });
                 else if (File.Exists(p))
@@ -1214,8 +1397,21 @@ namespace Fangcun
         // ---------- 折叠 ----------
         private void BtnCollapse_Click(object sender, RoutedEventArgs e)
         {
-            if (!_fence.Collapsed) { _normalHeight = _fence.Height; _fence.Collapsed = true; Height = 40; }
-            else { _fence.Collapsed = false; Height = _normalHeight; }
+            if (!_fence.Collapsed)
+            {
+                // 记下折叠前的真实高度（单独字段持久化），折叠本身绝不改动用户的尺寸设定
+                _normalHeight = ActualHeight > 80 ? ActualHeight : (_fence.NormalHeight > 80 ? _fence.NormalHeight : 320);
+                _fence.NormalHeight = _normalHeight;
+                _fence.Collapsed = true;
+                Height = 40;
+            }
+            else
+            {
+                _fence.Collapsed = false;
+                double h = _normalHeight > 80 ? _normalHeight : 320;
+                _fence.Height = h;   // 展开即恢复原高度，并确保落盘的是完整高度而不是 40
+                Height = h;
+            }
             Save();
         }
 

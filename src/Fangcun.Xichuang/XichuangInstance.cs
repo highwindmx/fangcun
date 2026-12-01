@@ -88,7 +88,12 @@ public class XichuangInstance
     /// </summary>
     public void GatherFromPaths(IEnumerable<string> paths)
     {
-        var list = paths.Where(p => !string.IsNullOrWhiteSpace(p)).Distinct().ToList();
+        // 快捷方式先解析成真实目标：槽位身份、标题匹配、重开线索都按真实文件/程序来，
+        // 否则 .lnk 的名字（"微信"）与窗口标题（"微信" / 文档名）对不上，归集与重开都会失准。
+        // 解析不出来（MSI 通告式/UWP/目标失效/带管理员标志）时保留原路径，Shell 仍能正常打开。
+        var list = paths.Where(p => !string.IsNullOrWhiteSpace(p))
+                        .Select(p => ShellOpen.ResolveTarget(p) ?? p)
+                        .Distinct().ToList();
         if (list.Count == 0) return;
 
         // ① 打开前快照
@@ -124,11 +129,11 @@ public class XichuangInstance
         }
         Launcher.RefreshActiveList();
 
-        // ③ 用默认应用打开
+        // ③ 打开（list 里已经是解析后的真实目标；解析失败的原 .lnk 同样能由 Shell 打开）
         bool anyOpened = false;
         foreach (var p in list)
         {
-            try { Process.Start(new ProcessStartInfo(p) { UseShellExecute = true }); anyOpened = true; }
+            try { ShellOpen.Open(p); anyOpened = true; }
             catch { /* 路径不存在/无关联程序：跳过 */ }
         }
 

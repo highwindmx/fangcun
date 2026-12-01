@@ -257,13 +257,19 @@ namespace Fangcun
         public static void Save() => Persistence.Save(Config);
 
         // 防止历史版本把围栏坐标写成离屏/污染值（-2106 / 106x63）跑到屏外看不见。
-        // 多显示器：优先按「跨显示器记忆(ScreenId+RelX/RelY)」还原到原属显示器；
-        // 记忆显示器不在（如副屏已拔掉）时沿用现有绝对坐标逻辑兜底主屏，且不覆盖记忆（插回时仍可还原）。
+        // 多显示器两级记忆：
+        //   ① 主记忆(ScreenId+RelX/RelY)：围栏"该待在哪块屏、屏上哪个位置"，副屏在场时用它；
+        //   ② 兜底记忆(FallbackScreenId+RelX/RelY)：主记忆的屏不在场时，停放在当前屏的位置。
+        // 两套各记一份、互不覆盖：拔掉副屏回兜底位，插回副屏回主记忆。
         private static void EnsureOnScreen(Fence fence, int index)
         {
             var screens = Screen.AllScreens;
 
-            // 1) 记忆的显示器当前仍连接 → 还原到该显示器上的相对位置
+            // 0) 历史配置可能把高度写坏了（例如折叠态把 40 落了盘），先按"未折叠"语义修一下
+            if (fence.Width < 120) fence.Width = 240;
+            if (!fence.Collapsed && fence.Height < 80) fence.Height = 320;
+
+            // 1) 主记忆的显示器当前仍连接 → 还原到该显示器上的相对位置
             if (!string.IsNullOrEmpty(fence.ScreenId))
             {
                 var remembered = screens.FirstOrDefault(s => s.DeviceName == fence.ScreenId);
@@ -277,7 +283,21 @@ namespace Fangcun
                 }
             }
 
-            // 2) 记忆显示器不在：用绝对坐标找当前所在屏；找不到再兜底主屏（不写 ScreenId，保留原记忆）
+            // 2) 主记忆的显示器不在（副屏被拔）→ 优先回到上次停放在当前屏的位置
+            if (!string.IsNullOrEmpty(fence.FallbackScreenId))
+            {
+                var fb = screens.FirstOrDefault(s => s.DeviceName == fence.FallbackScreenId);
+                if (fb != null)
+                {
+                    var wa = fb.WorkingArea;
+                    fence.X = wa.Left + fence.FallbackRelX;
+                    fence.Y = wa.Top + fence.FallbackRelY;
+                    ClampTo(fence, wa);
+                    return;   // 绝不改写 ScreenId：副屏插回时仍能回去
+                }
+            }
+
+            // 3) 两套记忆都用不上：用绝对坐标找当前所在屏；找不到再兜底主屏
             Screen? target = screens.FirstOrDefault(s => s.WorkingArea.Contains((int)fence.X, (int)fence.Y));
             if (target == null)
             {
@@ -293,15 +313,26 @@ namespace Fangcun
             }
             else
             {
-                // 在场上某屏：夹取回该屏内，并顺手把当前屏记为记忆（供下次还原）
-                var wa = target.WorkingArea;
-                ClampTo(fence, wa);
-                fence.ScreenId = target.DeviceName;
-                fence.RelX = fence.X - wa.Left;
-                fence.RelY = fence.Y - wa.Top;
+                // 在场上某屏：夹取回该屏内
+                ClampTo(fence, target.WorkingArea);
             }
-            if (fence.Width < 120) fence.Width = 240;
-            if (fence.Height < 80) fence.Height = 320;
+
+            // 把落点记进对应的记忆：有主记忆说明是副屏不在场 → 记兜底位；没有主记忆 → 记主记忆
+            var cur = screens.FirstOrDefault(s => s.WorkingArea.Contains((int)fence.X, (int)fence.Y))
+                      ?? target ?? Screen.PrimaryScreen!;
+            var cwa = cur.WorkingArea;
+            if (string.IsNullOrEmpty(fence.ScreenId))
+            {
+                fence.ScreenId = cur.DeviceName;
+                fence.RelX = fence.X - cwa.Left;
+                fence.RelY = fence.Y - cwa.Top;
+            }
+            else
+            {
+                fence.FallbackScreenId = cur.DeviceName;
+                fence.FallbackRelX = fence.X - cwa.Left;
+                fence.FallbackRelY = fence.Y - cwa.Top;
+            }
         }
 
         private static void ClampTo(Fence fence, Rectangle wa)

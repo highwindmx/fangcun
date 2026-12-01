@@ -119,19 +119,20 @@ public class WindowSlot : INotifyPropertyChanged
         {
             if (PathExists(SourcePath))
             {
-                Process.Start(new ProcessStartInfo(SourcePath!) { UseShellExecute = true });
+                // 槽位源可能是 .lnk：解析出真实目标再启动，重开的就是原来那份文件/那个程序
+                ShellOpen.Open(SourcePath!);
                 return true;
             }
             if (PathExists(ExePath))
             {
-                Process.Start(new ProcessStartInfo(ExePath!) { UseShellExecute = true });
+                ShellOpen.Open(ExePath!);
                 return true;
             }
             string? found = WindowManager.ExePathByProcessName(ProcessName);
             if (PathExists(found))
             {
                 ExePath = found;                    // 顺手补上，下次不必再查
-                Process.Start(new ProcessStartInfo(found!) { UseShellExecute = true });
+                ShellOpen.Open(found!);
                 return true;
             }
             if (!string.IsNullOrWhiteSpace(ProcessName) && ProcessName != "?")

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
+using System.IO;
 using System.Runtime.CompilerServices;
 using System.Text.Json.Serialization;
 using System.Windows.Media;
@@ -33,8 +34,56 @@ namespace Fangcun
     public class FenceItem : ViewModelBase
     {
         public string Path { get; set; } = "";
-        [JsonIgnore] public ImageSource? IconSource => IconService.GetIcon(Path);
-        public string DisplayName { get; set; } = "";
+
+        private string? _targetPath;
+
+        /// <summary>快捷方式(.lnk)解析出的真实目标。仅 .lnk 条目有值，随配置持久化。
+        /// 条目仍以 .lnk 路径为准（保留参数/工作目录/提权语义），该字段用于：
+        /// 取目标自身图标（不带快捷方式小箭头）、右键定位到目标、快捷方式被删后仍能打开目标。</summary>
+        public string? TargetPath
+        {
+            get => _targetPath;
+            set
+            {
+                if (_targetPath == value) return;
+                _targetPath = value;
+                OnPropertyChanged();
+                OnPropertyChanged(nameof(IconSource));   // 监视模式重命名换成别的目标时，图标随之刷新
+            }
+        }
+
+        [JsonIgnore]
+        public ImageSource? IconSource
+        {
+            get
+            {
+                var p = !string.IsNullOrEmpty(TargetPath)
+                        && (File.Exists(TargetPath) || Directory.Exists(TargetPath))
+                    ? TargetPath!
+                    : Path;
+                return IconService.GetIcon(p);
+            }
+        }
+
+        private string _displayName = "";
+        public string DisplayName
+        {
+            get => _displayName;
+            set
+            {
+                if (_displayName == value) return;
+                _displayName = value;
+                OnPropertyChanged();
+                OnPropertyChanged(nameof(HoverTip));   // 监视模式重命名后提示内容随之刷新
+            }
+        }
+
+        /// <summary>悬停提示：完整文件名（条目文字在图标/列表模式下会被裁剪或省略）。
+        /// 用系统 ToolTip 样式，不跟随围栏自定义字色，保证浅色/深色主题下都可读。
+        /// 省略占位格不弹提示；返回 null 时 WPF 不显示 ToolTip。</summary>
+        [JsonIgnore]
+        public string? HoverTip => IsEllipsis || string.IsNullOrEmpty(_displayName) ? null : _displayName;
+
         public int Order { get; set; }
         private bool _isSelected;
         [JsonIgnore]
@@ -106,6 +155,10 @@ namespace Fangcun
         private double _height = 320;
         public double Height { get => _height; set { _height = value; OnPropertyChanged(); } }
 
+        // 折叠前高度：折叠只是把窗口临时缩到 40，不能覆盖用户设定的 Height。
+        // 单独存一份，重启后展开才回得到原来的高度（旧配置缺此字段 = 0，按默认 320 处理）。
+        public double NormalHeight { get; set; }
+
         private bool _collapsed;
         public bool Collapsed { get => _collapsed; set { _collapsed = value; OnPropertyChanged(); } }
 
@@ -130,6 +183,13 @@ namespace Fangcun
         public string? ScreenId { get; set; }
         public double RelX { get; set; }
         public double RelY { get; set; }
+
+        // 兜底位置记忆：主记忆那块屏不在场时（副屏拔掉），围栏停放在当前屏（通常主屏）的位置。
+        // 两套记忆并存、互不覆盖：插回副屏回主记忆，再拔掉又回到这个兜底位置。
+        // 旧 config 无此字段则留空，启动时按绝对坐标/主屏级联兜底，并把落点补记到这里。
+        public string? FallbackScreenId { get; set; }
+        public double FallbackRelX { get; set; }
+        public double FallbackRelY { get; set; }
 
         private FenceStyle _style = new();
         public FenceStyle Style { get => _style; set { _style = value; OnPropertyChanged(); } }
