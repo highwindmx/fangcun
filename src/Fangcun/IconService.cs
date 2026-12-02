@@ -41,15 +41,42 @@ namespace Fangcun
         [DllImport("shell32.dll", CharSet = CharSet.Auto)]
         private static extern IntPtr SHGetFileInfo(string pszPath, uint dwFileAttributes, ref SHFILEINFO psfi, uint cbSizeFileInfo, uint uFlags);
 
+        [DllImport("shell32.dll", CharSet = CharSet.Auto)]
+        private static extern uint ExtractIconEx(string lpszFile, int nIconIndex, IntPtr[]? phIconLarge, IntPtr[]? phIconSmall, uint nIcons);
+
         [DllImport("user32.dll")]
         private static extern bool DestroyIcon(IntPtr hIcon);
 
-        public static ImageSource? GetIcon(string path, bool small = false)
+        public static ImageSource? GetIcon(string path, int iconIndex = -1, bool small = false)
         {
             if (string.IsNullOrEmpty(path)) return null;
-            if (Cache.TryGetValue(path, out var cached)) return cached;
+            string key = path + "|" + iconIndex + "|" + (small ? 1 : 0);
+            if (Cache.TryGetValue(key, out var cached)) return cached;
             try
             {
+                // 0) .lnk 指定的图标资源（.ico / DLL / exe + 索引）：SHGetFileInfo 拿不到指定索引，
+                //    必须用 ExtractIconEx。pythonw.exe 这类通用目标的快捷方式全靠这一路。
+                if (iconIndex >= 0 && File.Exists(path))
+                {
+                    var large = new IntPtr[1];
+                    var smallIcons = new IntPtr[1];
+                    if (ExtractIconEx(path, iconIndex, large, smallIcons, 1) > 0)
+                    {
+                        IntPtr h = small ? smallIcons[0] : large[0];
+                        if (h == IntPtr.Zero) h = small ? large[0] : smallIcons[0];
+                        if (h != IntPtr.Zero)
+                        {
+                            var src = Imaging.CreateBitmapSourceFromHIcon(h, Int32Rect.Empty, BitmapSizeOptions.FromEmptyOptions());
+                            src.Freeze();
+                            if (large[0] != IntPtr.Zero) DestroyIcon(large[0]);
+                            if (smallIcons[0] != IntPtr.Zero) DestroyIcon(smallIcons[0]);
+                            return Cache[key] = src;
+                        }
+                        if (large[0] != IntPtr.Zero) DestroyIcon(large[0]);
+                        if (smallIcons[0] != IntPtr.Zero) DestroyIcon(smallIcons[0]);
+                    }
+                }
+
                 var fi = new SHFILEINFO();
                 uint flags = SHGFI_ICON | (small ? SHGFI_SMALLICON : SHGFI_LARGEICON);
                 // 1) 真实文件/目录图标
@@ -66,13 +93,13 @@ namespace Fangcun
                     var src = Imaging.CreateBitmapSourceFromHIcon(fi.hIcon, Int32Rect.Empty, BitmapSizeOptions.FromEmptyOptions());
                     src.Freeze();
                     DestroyIcon(fi.hIcon);
-                    return Cache[path] = src;
+                    return Cache[key] = src;
                 }
-                return Cache[path] = null;
+                return Cache[key] = null;
             }
             catch
             {
-                return Cache[path] = null;
+                return Cache[key] = null;
             }
         }
     }

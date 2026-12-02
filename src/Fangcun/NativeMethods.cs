@@ -175,8 +175,10 @@ namespace Fangcun
         public static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
 
         public const int WM_NCHITTEST = 0x84;
-        // 用户拖拽缩放窗口的开始/结束。只有这之间产生的尺寸变化才算"用户设定"，才允许写回配置；
-        // 跨 DPI 显示器移动、改缩放、分辨率变更、系统夹取窗口同样会触发 SizeChanged，但不应污染配置。
+        // WM_ENTERSIZEMOVE/EXITSIZEMOVE 在【移动】和【缩放】窗口时都会发，
+        // 不能据此认定用户改了尺寸（副屏拖动被边界夹取时会把系统改的尺寸当成用户设定写回 → 围栏自己变大）。
+        // WM_SIZING 只在用户真正拖窗口边缘时发，用它做尺寸回写门控才准确。
+        public const int WM_SIZING = 0x0214;
         public const int WM_ENTERSIZEMOVE = 0x0231;
         public const int WM_EXITSIZEMOVE = 0x0232;
         // 光标：WM_SETCURSOR 里对 HTCAPTION(标题栏)设 SizeAll 移动光标——因为 HTCAPTION 属非客户区，

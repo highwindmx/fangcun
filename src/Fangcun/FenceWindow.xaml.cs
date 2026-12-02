@@ -30,7 +30,7 @@ namespace Fangcun
         private FenceItem? _dragItem;
         private int _insertIndex = -1;           // 拖拽时实时算出的插入位置（0..Count），供 Drop 使用
         private bool _dragging;                  // 正在拖条目：抑制悬停提示，避免提示浮层遮挡插入指示线
-        private bool _userSizing;                // 用户正拖着窗口边缘缩放（WM_ENTERSIZEMOVE..EXITSIZEMOVE）
+        private bool _userSizing;                // 用户正拖着窗口边缘缩放（WM_SIZING..EXITSIZEMOVE），移动窗口不算
         private double _sizingDpiScale = 1.0;    // 开始缩放时的 DPI 比例，用于识别"拖拽途中跨了不同缩放的屏"
         private Point _dragStart;
         private int _anchorIndex = -1;   // Shift 多选的锚点
@@ -123,9 +123,9 @@ namespace Fangcun
             SizeChanged += (_, _) =>
             {
                 _titleBarHeight = Math.Max(26, TitleBar.ActualHeight);
-                // 尺寸只认「用户手动拖拽缩放」：拖拽由 WM_ENTERSIZEMOVE/EXITSIZEMOVE 标记。
-                // 跨 DPI 显示器移动（Per-Monitor V2 会按物理尺寸守恒重算窗口）、改缩放、分辨率变更、
-                // 拔插屏幕时系统夹取窗口，都会走到这里——若无条件回写配置，用户设定值就被系统悄悄改掉了，
+                // 尺寸只认「用户手动拖拽边缘缩放」：由 WM_SIZING 标记（移动窗口不发该消息）。
+                // 移动窗口被副屏边界夹取、跨 DPI 显示器移动（物理尺寸守恒重算 DIP）、改缩放、
+                // 分辨率变更、拔插屏幕都会走到 SizeChanged——若无条件回写，用户设定就被系统悄悄改掉，
                 // 这正是「围栏大小自己变」的主因。折叠态同理：40px 是临时高度，不算用户设定。
                 if (_userSizing && !_fence.Collapsed)
                 {
@@ -498,8 +498,10 @@ namespace Fangcun
                 if (it != null)
                 {
                     it.Path = newPath;
-                    var fresh = CreateItem(newPath);      // 重新解析目标（.lnk 可能被换成了别的程序）
+                    var fresh = CreateItem(newPath);      // 重新解析目标/图标（.lnk 可能被换成别的程序或图标）
                     it.TargetPath = fresh.TargetPath;
+                    it.IconPath = fresh.IconPath;
+                    it.IconIndex = fresh.IconIndex;
                     it.DisplayName = fresh.DisplayName;
                     Save(); ScheduleBadgeUpdate();
                 }
@@ -694,9 +696,11 @@ namespace Fangcun
         // ---------- WndProc 钩子：原生缩放 / 原生移动 / 双击重命名 ----------
         private IntPtr HwndHook(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
         {
-            // 用户拖拽缩放的生命周期：只有这段窗口内的尺寸变化才是"用户设定"，退出时落盘一次。
-            // 其余来源（跨 DPI 移动、系统夹取、分辨率变更）不落盘，避免"大小自己变"被写进配置。
-            if (msg == NativeMethods.WM_ENTERSIZEMOVE)
+            // 用户拖拽【边缘缩放】的生命周期：由 WM_SIZING 标记，退出时落盘一次。
+            // 关键：WM_ENTERSIZEMOVE/EXITSIZEMOVE 在【移动】窗口时也发——把围栏拖到副屏时
+            // 系统夹取/跨屏重算引起的尺寸变化曾被当成用户设定写回，这正是「副屏围栏自己变大」的根因。
+            // 移动不发 WM_SIZING，因此这里只认真实缩放；跨 DPI / 分辨率变更等系统行为也不落盘。
+            if (msg == NativeMethods.WM_SIZING)
             {
                 _userSizing = true;
                 _sizingDpiScale = VisualTreeHelper.GetDpi(this).DpiScaleX;
@@ -709,6 +713,7 @@ namespace Fangcun
                 bool sameDpi = Math.Abs(dpiNow - _sizingDpiScale) < 0.001;
                 if (_userSizing && sameDpi && !_fence.Collapsed && ActualWidth > 0 && ActualHeight > 0)
                 {
+                    Log($"CommitSize '{_fence.Title}': {_fence.Width:F1}x{_fence.Height:F1} -> {ActualWidth:F1}x{ActualHeight:F1}");
                     _fence.Width = ActualWidth;
                     _fence.Height = ActualHeight;
                     _normalHeight = Math.Max(ActualHeight, 80);
@@ -997,23 +1002,32 @@ namespace Fangcun
         // 路径仍保留 .lnk 本身——直达启动会带上快捷方式的参数与工作目录，带「以管理员身份运行」时也由 Shell 正常弹 UAC。
         private static FenceItem CreateItem(string path)
         {
-            string? target = null;
-            if (Fangcun.Xichuang.ShellOpen.IsShortcut(path))
-                target = Fangcun.Xichuang.ShellOpen.ResolveTarget(path);
-
+            var t = Fangcun.Xichuang.ShellOpen.ResolveShortcut(path);
             string name = Path.GetFileName(path) ?? path;
-            // 快捷方式显示名去掉 .lnk 后缀（与资源管理器一致），图标取目标自身（无小箭头）
+            // 快捷方式显示名去掉 .lnk 后缀（与资源管理器一致）
             if (name.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase)) name = name[..^4];
 
-            return new FenceItem { Path = path, DisplayName = name, TargetPath = target };
+            return new FenceItem
+            {
+                Path = path,
+                DisplayName = name,
+                TargetPath = t?.TargetPath,
+                IconPath = t?.IconLocation,
+                IconIndex = t?.IconIndex ?? 0
+            };
         }
 
-        // 旧配置迁移：补齐快捷方式的解析目标，并把显示名里的 .lnk 去掉
+        // 旧配置迁移：补齐快捷方式的目标、自定义图标与显示名（IconPath 只在缺时补，不覆盖新解析值）
         private static void NormalizeItem(FenceItem it)
         {
-            if (!Fangcun.Xichuang.ShellOpen.IsShortcut(it.Path)) return;
-            if (string.IsNullOrEmpty(it.TargetPath))
-                it.TargetPath = Fangcun.Xichuang.ShellOpen.ResolveTarget(it.Path);
+            var t = Fangcun.Xichuang.ShellOpen.ResolveShortcut(it.Path);
+            if (t == null) return;
+            if (string.IsNullOrEmpty(it.TargetPath)) it.TargetPath = t.TargetPath;
+            if (string.IsNullOrEmpty(it.IconPath) && !string.IsNullOrEmpty(t.IconLocation))
+            {
+                it.IconPath = t.IconLocation;
+                it.IconIndex = t.IconIndex;
+            }
             if (!string.IsNullOrEmpty(it.DisplayName)
                 && it.DisplayName.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase))
                 it.DisplayName = it.DisplayName[..^4];

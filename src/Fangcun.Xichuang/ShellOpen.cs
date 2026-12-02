@@ -13,6 +13,10 @@ namespace Fangcun.Xichuang
         public string Arguments { get; init; } = "";
         public string WorkingDirectory { get; init; } = "";
         public int ShowCmd { get; init; }
+        /// <summary>.lnk 自定义图标路径（IconLocation）。很多快捷方式指向 pythonw.exe 这类通用 exe，
+        /// 真实图标不在目标里，而在 .lnk 自身指定的 .ico —— 丢掉它就会导致图标消失。</summary>
+        public string IconLocation { get; init; } = "";
+        public int IconIndex { get; init; }
     }
 
     /// <summary>
@@ -56,10 +60,14 @@ namespace Fangcun.Xichuang
 
         /// <summary>把路径解析成真实目标（非快捷方式原样返回）。解析不出返回 null，由调用方决定回退。</summary>
         public static string? ResolveTarget(string? path)
+            => ResolveShortcut(path)?.TargetPath;
+
+        /// <summary>解析快捷方式的完整信息（目标/参数/图标）；非快捷方式返回 null。</summary>
+        public static ShortcutTarget? ResolveShortcut(string? path)
         {
             if (string.IsNullOrWhiteSpace(path)) return null;
-            if (!IsShortcut(path)) return path;
-            return ShortcutResolver.Resolve(path)?.TargetPath;
+            if (!IsShortcut(path)) return null;
+            return ShortcutResolver.Resolve(path);
         }
     }
 
@@ -99,12 +107,25 @@ namespace Fangcun.Xichuang
                     wd = Path.GetDirectoryName(target) ?? "";
                 link.GetShowCmd(out int showCmd);
 
+                // 自定义图标：.lnk 的 IconLocation 可以是绝对路径、相对路径或环境变量。
+                // 只保留磁盘上真实存在的，取不到就交给调用方回退目标图标。
+                sb.Clear(); link.GetIconLocation(sb, sb.Capacity, out int iconIdx);
+                string icon = Environment.ExpandEnvironmentVariables(sb.ToString()).Trim().Trim('"');
+                if (!string.IsNullOrWhiteSpace(icon))
+                {
+                    if (!Path.IsPathRooted(icon))
+                        icon = Path.Combine(Path.GetDirectoryName(lnkPath) ?? "", icon);
+                    if (!File.Exists(icon)) icon = "";
+                }
+
                 return new ShortcutTarget
                 {
                     TargetPath = target,
                     Arguments = args,
                     WorkingDirectory = wd,
-                    ShowCmd = showCmd
+                    ShowCmd = showCmd,
+                    IconLocation = icon,
+                    IconIndex = iconIdx
                 };
             }
             catch { return null; }

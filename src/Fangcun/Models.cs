@@ -52,11 +52,42 @@ namespace Fangcun
             }
         }
 
+        // .lnk 里指定的自定义图标（如 pythonw.exe 快捷方式指向一个 app_icon.ico）。
+        // 目标本身没有像样图标时，必须用它，否则图标会“消失”。随配置持久化。
+        private string? _iconPath;
+        public string? IconPath
+        {
+            get => _iconPath;
+            set
+            {
+                if (_iconPath == value) return;
+                _iconPath = value;
+                OnPropertyChanged();
+                OnPropertyChanged(nameof(IconSource));
+            }
+        }
+        private int _iconIndex;
+        public int IconIndex
+        {
+            get => _iconIndex;
+            set
+            {
+                if (_iconIndex == value) return;
+                _iconIndex = value;
+                OnPropertyChanged();
+                OnPropertyChanged(nameof(IconSource));
+            }
+        }
+
         [JsonIgnore]
         public ImageSource? IconSource
         {
             get
             {
+                // 1) 快捷方式自定义图标优先（取指定索引，能拿到 .ico / DLL 资源里的那一个）
+                if (!string.IsNullOrEmpty(IconPath) && File.Exists(IconPath!))
+                    return IconService.GetIcon(IconPath!, IconIndex);
+                // 2) 目标自身图标（无快捷方式小箭头）
                 var p = !string.IsNullOrEmpty(TargetPath)
                         && (File.Exists(TargetPath) || Directory.Exists(TargetPath))
                     ? TargetPath!
