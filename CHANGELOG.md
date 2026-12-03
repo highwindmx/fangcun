@@ -6,12 +6,14 @@
 
 ## [未发布]
 
-1.0.0 之后的两处小修补，版本号不变。
+1.0.0 之后的几处小修补，版本号不变。
 
 ### 修复
 
 -   **快捷方式图标消失**：1.0.0 改为取目标自身图标后，`.lnk` 里自带的自定义图标（`IconLocation`）被丢掉——指向 `pythonw.exe` 这类通用程序时图标就没了。现在解析并持久化 `IconLocation/IconIndex`，取图优先用 `.lnk` 指定的图标（按索引提取），再回退目标图标；旧配置启动时自动补齐
 -   **副屏围栏自行变大**：`WM_ENTERSIZEMOVE/EXITSIZEMOVE` 在移动窗口时也会发，拖动围栏到副屏时被系统夹取的尺寸变化被当成用户缩放写回配置。改用只在拖边缘时才发的 `WM_SIZING` 作尺寸回写门控，并在日志中记录每次尺寸提交
+-   **主动换屏/兜底位置被系统误改**：主记忆改写原用 `_userSizing`（仅拖边缘时为真），单纯把围栏拖到别的屏识别不到，现改用 `_userMoving`（`WM_ENTERSIZEMOVE..EXITSIZEMOVE`，移动/缩放都算）；拔掉副屏时系统把窗口甩回主屏，`LocationChanged` 会顺手覆盖用户摆好的主屏兜底位，现在兜底记忆只在用户自己拖动时写入
+-   **围栏尺寸守护**：删除 `SizeChanged` 里 `_userSizing` 回写尺寸的旁路（它配合 `LocationChanged` 的无条件 `Save()`，绕过了 `WM_EXITSIZEMOVE` 的跨 DPI/折叠态检查）。新增 `EnforceConfiguredSize()`：配置 `Width/Height` 为唯一权威，贴靠/分辨率变更/显示器迁移等非拖拽引起的尺寸偏离自动按配置恢复，并写 `SizeDrift` 日志
 
 ## [1.0.0] - 2026-12-01
 

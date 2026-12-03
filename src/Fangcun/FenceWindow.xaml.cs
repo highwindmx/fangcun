@@ -30,13 +30,18 @@ namespace Fangcun
         private FenceItem? _dragItem;
         private int _insertIndex = -1;           // 拖拽时实时算出的插入位置（0..Count），供 Drop 使用
         private bool _dragging;                  // 正在拖条目：抑制悬停提示，避免提示浮层遮挡插入指示线
-        private bool _userSizing;                // 用户正拖着窗口边缘缩放（WM_SIZING..EXITSIZEMOVE），移动窗口不算
+        private bool _userMoving;                // 用户正拖着窗口（WM_ENTERSIZEMOVE..EXITSIZEMOVE，移动/缩放都算）：用于判定主动换屏
+        private bool _userSizing;                // 用户正拖着窗口边缘缩放（仅 WM_SIZING）：用于判定尺寸回写，移动不算
         private double _sizingDpiScale = 1.0;    // 开始缩放时的 DPI 比例，用于识别"拖拽途中跨了不同缩放的屏"
         private Point _dragStart;
         private int _anchorIndex = -1;   // Shift 多选的锚点
         private bool _suppressClear;      // 点击发生在条目上时抑制“点空白处清空选区”
         private bool _expanded;          // 角标向下撑大（展开全部）态：点击后保持显示全部；用户手动缩回则自动退回截断态
         private double _normalHeight;
+        // 尺寸守护：配置里的 Width/Height 是唯一权威。只有用户拖窗口边缘（_userSizing）才允许改变尺寸；
+        // Windows 贴靠/最大化/显示器迁移等会绕过 WM_SIZING 直接改窗口矩形，导致"配置没变但窗口变大"。
+        private bool _sizeGuardArmed;            // Loaded 之后才启用，避开初始化布局的中间尺寸
+        private bool _sizeGuardBusy;             // 正在按配置恢复，防止 SizeChanged 递归
         // 全局鼠标钩子（WH_MOUSE_LL）：点击围栏外任意处即取消选中。delegate 需保留引用防 GC。
         private NativeMethods.HookProc? _mouseProc;
         private IntPtr _mouseHook = IntPtr.Zero;
@@ -119,29 +124,31 @@ namespace Fangcun
                 // 启动还原的围栏：reparent(设 owner=桌面)后沉到桌面层，避免刚启动就盖住用户正在用的窗口；
                 // 置底模式亦在加载完成后再沉底一次（与 ApplyLayerMode 的初始化呼应，确保不盖住应用窗口）。
                 if (_sendBackOnLoad || _fence.LayerMode == LayerMode.Bottom) SendToBack();
+                // 布局稳定后再启用尺寸守护，并立即校验一次：启动后窗口可能已被外部（贴靠/显示器迁移）撑大
+                Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.ApplicationIdle,
+                    (Action)(() => { _sizeGuardArmed = true; EnforceConfiguredSize(); }));
             };
             SizeChanged += (_, _) =>
             {
                 _titleBarHeight = Math.Max(26, TitleBar.ActualHeight);
-                // 尺寸只认「用户手动拖拽边缘缩放」：由 WM_SIZING 标记（移动窗口不发该消息）。
-                // 移动窗口被副屏边界夹取、跨 DPI 显示器移动（物理尺寸守恒重算 DIP）、改缩放、
-                // 分辨率变更、拔插屏幕都会走到 SizeChanged——若无条件回写，用户设定就被系统悄悄改掉，
-                // 这正是「围栏大小自己变」的主因。折叠态同理：40px 是临时高度，不算用户设定。
-                if (_userSizing && !_fence.Collapsed)
-                {
-                    _fence.Width = ActualWidth;
-                    _fence.Height = ActualHeight;
-                }
+                // 尺寸绝不在 SizeChanged 里写回模型！
+                // 这里曾有旁路：_userSizing 为真时写 _fence.Width/Height，而 LocationChanged 里
+                // 无条件的 Save() 会把它持久化——绕过 WM_EXITSIZEMOVE 的日志/DPI/折叠态检查。
+                // 移动窗口被副屏边界夹取、跨 DPI 重算、分辨率变更、拔插屏幕都会触发 SizeChanged，
+                // 尺寸就是这样被系统悄悄改大且不留 CommitSize 日志的。
+                // 现在尺寸只在 WM_EXITSIZEMOVE 一处统一落盘（见 HwndHook）。
                 ApplyClip();
                 // 省略模式：布局/尺寸变化后刷新右下角截断计数角标
                 if (_fence.Overflow == OverflowMode.Ellipsis) RefreshBadge();
                 // 自适应开启时，缩放围栏后延迟重算，使背景随所在桌面区域变化（缺陷2）
                 if (_fence.Style.UseWallpaperTint) { _tintDebounce.Stop(); _tintDebounce.Start(); }
+                // 尺寸守护：非用户拖边缘造成的偏离，一律按配置恢复（详见 EnforceConfiguredSize）
+                EnforceConfiguredSize();
             };
             LocationChanged += (_, _) =>
             {
                 // owner 模式下窗口仍是顶层，Left/Top 恒为屏幕坐标，写回无污染风险
-                _fence.X = Left;
+                _fence.X = Left;   // 位置写回（尺寸不在这里写，见 SizeChanged / EnforceConfiguredSize）
                 _fence.Y = Top;
                 UpdateScreenMemory();   // 仅当记住的显示器在场才更新记忆，副屏拔掉时不覆盖
                 Save();
@@ -224,10 +231,10 @@ namespace Fangcun
                 }
 
                 // ② 主记忆的屏在场，且【用户正拖着围栏】跨到别的屏 → 主动换屏：改写主记忆，兜底记忆作废。
-                //    必须限定 _userSizing：副屏刚插回时，系统会先把窗口留在主屏、随后才由 DisplaySettingsChanged
-                //    还原回副屏；若这里不加限定，那一瞬间会被误判成"用户换屏"，把主记忆改写成主屏并清掉兜底位，
-                //    结果是副屏插回后不回去、下次启动也跑去主屏。
-                if (rememberedPresent && _userSizing)
+                //    限定 _userMoving（拖动，含移动/缩放；不能用 _userSizing——那只在拖边缘缩放时为真，
+                //    单纯把围栏拖到别的屏就识别不到）。副屏刚插回时系统先把窗口留在主屏、随后才由
+                //    DisplaySettingsChanged 还原回副屏；那一瞬间 _userMoving=false，不会被误判成换屏。
+                if (rememberedPresent && _userMoving)
                 {
                     string oldId = _fence.ScreenId ?? "";
                     _fence.ScreenId = cur.DeviceName;
@@ -240,13 +247,19 @@ namespace Fangcun
                     return;
                 }
 
-                // ③ 主记忆的屏不在场（副屏被拔）：此刻在主屏只是系统兜底，绝不覆盖主记忆，
-                //    改为写兜底记忆——下次副屏仍不在时就能回到用户摆好的这个位置。
-                _fence.FallbackScreenId = cur.DeviceName;
-                _fence.FallbackRelX = relX;
-                _fence.FallbackRelY = relY;
+                // ③ 主记忆的屏不在场（副屏被拔）：此刻在主屏只是系统兜底，绝不覆盖主记忆。
+                //    兜底记忆只在【用户自己拖动】时写：否则拔掉副屏的瞬间系统把窗口甩到主屏，
+                //    LocationChanged 会把上次用户摆好的主屏位置覆盖掉 —— 这正是"回到主屏的位置
+                //    不是上次记住的地址"的根因。
+                if (_userMoving)
+                {
+                    _fence.FallbackScreenId = cur.DeviceName;
+                    _fence.FallbackRelX = relX;
+                    _fence.FallbackRelY = relY;
+                    Log($"UpdateScreenMemory: 兜底位 {cur.DeviceName} (RelX={relX:0}, RelY={relY:0})");
+                }
 
-                // 老配置没有主记忆：顺手把当前位置记成主记忆
+                // 老配置没有主记忆：顺手把当前位置记成主记忆（初始化时也要记，不限定拖动）
                 if (string.IsNullOrEmpty(_fence.ScreenId))
                 {
                     _fence.ScreenId = cur.DeviceName;
@@ -693,6 +706,31 @@ namespace Fangcun
             catch { }
         }
 
+        /// <summary>
+        /// 尺寸守护：配置里的 Width/Height 是唯一权威。
+        /// 只有用户拖窗口边缘（_userSizing）才允许改变尺寸，并由 WM_EXITSIZEMOVE 写回配置；
+        /// Windows 贴靠/最大化/显示器迁移等会绕过 WM_SIZING 直接改窗口矩形——那正是
+        /// 「config 尺寸没变、窗口却变大了」的来源（无 CommitSize 日志可查）。
+        /// 这里检测到非用户造成的偏离就按配置恢复，并记 SizeDrift 日志便于定位。
+        /// </summary>
+        private void EnforceConfiguredSize()
+        {
+            if (!_sizeGuardArmed || _sizeGuardBusy || _userSizing || _fence.Collapsed) return;
+            if (ActualWidth <= 0 || ActualHeight <= 0) return;
+
+            double dw = Math.Abs(ActualWidth - _fence.Width);
+            double dh = Math.Abs(ActualHeight - _fence.Height);
+            if (dw <= 1.5 && dh <= 1.5) return;
+
+            Log($"SizeDrift '{_fence.Title}': 配置 {_fence.Width:F1}x{_fence.Height:F1} -> 实际 {ActualWidth:F1}x{ActualHeight:F1}，按配置恢复");
+            _sizeGuardBusy = true;
+            Width = _fence.Width;
+            Height = _fence.Height;
+            // 等布局把恢复后的尺寸落定再解锁，避免同一轮 SizeChanged 反复进入
+            Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.ApplicationIdle,
+                (Action)(() => _sizeGuardBusy = false));
+        }
+
         // ---------- WndProc 钩子：原生缩放 / 原生移动 / 双击重命名 ----------
         private IntPtr HwndHook(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
         {
@@ -700,7 +738,11 @@ namespace Fangcun
             // 关键：WM_ENTERSIZEMOVE/EXITSIZEMOVE 在【移动】窗口时也发——把围栏拖到副屏时
             // 系统夹取/跨屏重算引起的尺寸变化曾被当成用户设定写回，这正是「副屏围栏自己变大」的根因。
             // 移动不发 WM_SIZING，因此这里只认真实缩放；跨 DPI / 分辨率变更等系统行为也不落盘。
-            if (msg == NativeMethods.WM_SIZING)
+            if (msg == NativeMethods.WM_ENTERSIZEMOVE)
+            {
+                _userMoving = true;   // 移动也开始：主动换屏判定需要它（缩放判定另用 _userSizing）
+            }
+            else if (msg == NativeMethods.WM_SIZING)
             {
                 _userSizing = true;
                 _sizingDpiScale = VisualTreeHelper.GetDpi(this).DpiScaleX;
@@ -721,6 +763,7 @@ namespace Fangcun
                     Save();
                 }
                 _userSizing = false;
+                _userMoving = false;
             }
 
             if (msg == NativeMethods.WM_NCHITTEST)
