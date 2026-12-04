@@ -1,0 +1,10 @@
+<Window x:Class="Fangcun.TaskbarDrawerWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="方寸" Width="1" Height="1"
+        ShowInTaskbar="True" WindowStartupLocation="Manual"
+        WindowStyle="None" ResizeMode="NoResize"
+        Background="Transparent" ShowActivated="False" Focusable="False">
+    <!-- 纯任务栏宿主：不可见，只为保住任务栏图标 + 承载右键 JumpList -->
+    <Grid/>
+</Window>

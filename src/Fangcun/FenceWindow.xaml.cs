@@ -108,6 +108,11 @@ namespace Fangcun
                 else if (e.PropertyName == nameof(Fence.Overflow))
                     ApplyOverflowMode();
             };
+            // 围栏条目增删改/重排后，若它是任务栏抽屉的数据源，同步刷新系统 JumpList
+            _fence.Items.CollectionChanged += (_, _) =>
+            {
+                if (App.IsDrawerFence(_fence)) App.RefreshJumpList();
+            };
             // 旧配置迁移：快捷方式条目补上解析目标、显示名去掉 .lnk（启动后随 App.Save() 落盘，只跑一次）
             foreach (var it in _fence.Items) NormalizeItem(it);
             ApplyOverflowMode();
@@ -1666,7 +1671,17 @@ namespace Fangcun
             LayerWindow.IsChecked = _fence.LayerMode == LayerMode.Window;
             SyncManual.IsChecked = _fence.SyncMode == SyncMode.Manual;
             SyncWatch.IsChecked = _fence.SyncMode == SyncMode.Watch;
+            MenuTaskbarDrawer.IsChecked = App.IsDrawerFence(_fence);
             UpdatePresetChecks();
+        }
+
+        // 围栏「…」菜单的「加入抽屉」：勾上=加入任务栏右键抽屉，取消=移出。
+        // 可同时加入多个围栏（抽屉里按加入顺序排列，围栏之间自动加分隔线）；
+        // 全部移出后抽屉为空，任务栏图标也随之隐藏。
+        private void MenuTaskbarDrawer_Click(object sender, RoutedEventArgs e)
+        {
+            App.ToggleDrawerFence(_fence.Id);
+            MenuTaskbarDrawer.IsChecked = App.IsDrawerFence(_fence);
         }
 
         // ---------- 显示模式（图标/列表） ----------
@@ -1677,6 +1692,11 @@ namespace Fangcun
         }
 
         private double _titleBarHeight = 26;
+
+        public Fence Fence => _fence;
+
+        // 真实可见性（Win32），供任务栏左键切换抽屉围栏显隐使用
+        public bool IsDesktopVisible => _hwnd != IntPtr.Zero ? NativeMethods.IsWindowVisible(_hwnd) : IsVisible;
 
         // 托盘"隐藏/显示所有围栏"：用 Win32 ShowWindow 直接显隐，避免 WPF Hide/Show 的副作用。
         // owner 模式下窗口仍是顶层、坐标系统不变，恢复显示无需重新定位（无需 SetWindowPos）。

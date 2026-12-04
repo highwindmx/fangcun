@@ -232,5 +232,16 @@ namespace Fangcun
     public class AppConfig
     {
         public ObservableCollection<Fence> Fences { get; set; } = new();
+
+        // 任务栏抽屉包含哪些围栏（按加入顺序），空集合 = 抽屉里没有任何条目。
+        // 首次使用默认为空——不再"至少回退到第一个围栏"，否则取消加入后条目仍然在。
+        public List<string> TaskbarDrawerFenceIds { get; set; } = new();
+
+        // 任务栏图标是否显示（托盘「显示/隐藏任务栏抽屉」）。默认关闭：
+        // 只有用户主动给某个围栏勾上「加入抽屉」时才自动打开，避免首启就挂一个空图标。
+        public bool TaskbarDrawerEnabled { get; set; }
+
+        // 旧版单值抽屉源，仅供读取老配置时迁移一次；迁移后置空，防止"取消全部加入"后被复活。
+        public string? TaskbarDrawerFenceId { get; set; }
     }
 }

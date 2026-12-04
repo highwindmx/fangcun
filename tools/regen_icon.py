@@ -29,15 +29,15 @@ GLYPH = "寸"
 # 内边距/圆角 = 像素比例, 字号 = 渲染 256 时的相对倍率
 # 越小的尺寸字号略小、圆角略大(避免大圆角吃光空间), 边距相对略小(让字更易读)
 PER_SIZE_TUNE = {
-    16:  dict(pad=0.04, radius=0.28, font=0.50),
-    20:  dict(pad=0.06, radius=0.26, font=0.52),
-    24:  dict(pad=0.08, radius=0.24, font=0.54),
-    32:  dict(pad=0.10, radius=0.22, font=0.56),
-    40:  dict(pad=0.10, radius=0.22, font=0.58),
-    48:  dict(pad=0.10, radius=0.22, font=0.60),
-    64:  dict(pad=0.10, radius=0.22, font=0.60),
-    128: dict(pad=0.10, radius=0.22, font=0.60),
-    256: dict(pad=0.10, radius=0.22, font=0.60),
+    16:  dict(pad=0.04, radius=0.28, font=0.44),
+    20:  dict(pad=0.06, radius=0.26, font=0.46),
+    24:  dict(pad=0.08, radius=0.24, font=0.48),
+    32:  dict(pad=0.10, radius=0.22, font=0.49),
+    40:  dict(pad=0.10, radius=0.22, font=0.51),
+    48:  dict(pad=0.10, radius=0.22, font=0.53),
+    64:  dict(pad=0.10, radius=0.22, font=0.53),
+    128: dict(pad=0.10, radius=0.22, font=0.53),
+    256: dict(pad=0.10, radius=0.22, font=0.53),
 }
 
 
@@ -143,7 +143,7 @@ def main():
     args = ap.parse_args()
 
     repo = Path(__file__).resolve().parent.parent
-    default_out = repo / "Fangcun" / "Assets" / "fangcun.ico"
+    default_out = repo / "src" / "Fangcun" / "Assets" / "fangcun.ico"
     out_path = Path(args.out) if args.out else default_out
 
     sizes = [int(x) for x in args.sizes.split(",")]

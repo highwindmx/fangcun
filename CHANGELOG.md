@@ -4,16 +4,25 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
-## [未发布]
+## [1.0.1] - 2026-12-04
 
-1.0.0 之后的几处小修补，版本号不变。
+任务栏抽屉上线：方寸在任务栏常驻一个图标，右键是从任务栏向上弹出的软件抽屉，左键切换抽屉内围栏显隐。
+
+### 新增
+
+-   **任务栏抽屉**：方寸在任务栏常驻一个不可见宿主图标（不弹窗）。右键点它是 Windows 原生跳转列表（JumpList），从任务栏向上弹出抽屉里的软件图标，点击直接启动（`.lnk` 的参数、工作目录、提权语义保留）；左键点它则切换抽屉内围栏的显示/隐藏。抽屉内容在围栏「⋯」菜单里用「加入抽屉」勾选，**支持加入多个围栏**（按加入顺序排列，围栏之间自动加一条系统分隔线）；条目增删或重排后跳转列表自动刷新。托盘只保留「显示/隐藏任务栏抽屉」一项，用于控制任务栏图标本身显不显示
+-   **图标微调**：多尺寸 ico 与运行时托盘图标的白色「寸」字缩小约 12%，小尺寸下四周留白更匀、不顶圆角
+-   **托盘菜单顺序**：「显示/隐藏任务栏抽屉」移到「隐藏/显示所有围栏」下方，两项桌面可见性开关相邻
 
 ### 修复
 
+-   **抽屉默认强塞一个围栏**：`TaskbarDrawerFenceId` 单值为空时会回退到第一个围栏，导致"从没加入过"也出现在右键菜单里，且取消加入后又回退到别的围栏。改为集合 `TaskbarDrawerFenceIds`，默认空；取消勾选就是真的移出，全部移出后任务栏图标随之隐藏（老配置里的单值字段只迁移一次，随后清空，避免复活）
+-   **抽屉里部分条目没有图标**：只有目标是 `.exe` 或带自定义图标时才设 `IconResourcePath`，其余条目 Shell 会画成本进程（方寸）的图标。改为把每个条目的真实图标导出成缓存 `.ico`（`%LocalAppData%\Fangcun\icons\`，按路径+索引+修改时间做键）再交给 `JumpTask`，取图口径与围栏内显示完全一致。导出时不用 `Icon.Save`（会按源帧位深写，实测 48px 帧为 4bpp，颜色失真），改为把 HICON 经 WPF 转 BGRA32 后自拼 ICO 容器
 -   **快捷方式图标消失**：1.0.0 改为取目标自身图标后，`.lnk` 里自带的自定义图标（`IconLocation`）被丢掉——指向 `pythonw.exe` 这类通用程序时图标就没了。现在解析并持久化 `IconLocation/IconIndex`，取图优先用 `.lnk` 指定的图标（按索引提取），再回退目标图标；旧配置启动时自动补齐
 -   **副屏围栏自行变大**：`WM_ENTERSIZEMOVE/EXITSIZEMOVE` 在移动窗口时也会发，拖动围栏到副屏时被系统夹取的尺寸变化被当成用户缩放写回配置。改用只在拖边缘时才发的 `WM_SIZING` 作尺寸回写门控，并在日志中记录每次尺寸提交
 -   **主动换屏/兜底位置被系统误改**：主记忆改写原用 `_userSizing`（仅拖边缘时为真），单纯把围栏拖到别的屏识别不到，现改用 `_userMoving`（`WM_ENTERSIZEMOVE..EXITSIZEMOVE`，移动/缩放都算）；拔掉副屏时系统把窗口甩回主屏，`LocationChanged` 会顺手覆盖用户摆好的主屏兜底位，现在兜底记忆只在用户自己拖动时写入
 -   **围栏尺寸守护**：删除 `SizeChanged` 里 `_userSizing` 回写尺寸的旁路（它配合 `LocationChanged` 的无条件 `Save()`，绕过了 `WM_EXITSIZEMOVE` 的跨 DPI/折叠态检查）。新增 `EnforceConfiguredSize()`：配置 `Width/Height` 为唯一权威，贴靠/分辨率变更/显示器迁移等非拖拽引起的尺寸偏离自动按配置恢复，并写 `SizeDrift` 日志
+-   **任务栏右键抽屉为空**：三个原因叠加。① `JumpTask.ApplicationPath` 必须是可执行文件的**完整绝对路径**，直填 `.lnk` / 文件夹 / 文档、或只写 `explorer.exe` 相对名，都会被 Shell 丢弃；② `CustomCategory` 在本机 Win11 上会被 `AppendCategory` **整类拒绝**（探针实测：默认「任务」分类 2 条成功、自定义分类 1 条被拒），方寸 12 条同分类因此全灭；③ `IconResourcePath` 空字符串也可能判无效。现改为 `explorer.exe` 绝对路径中转、目标作参数（`.lnk` 的参数/提权仍由 Shell 解析），不设 `CustomCategory` 走默认分类，图标仅在有有效来源时设置；日志记录「添加 N 项 / 提交后 M 项」并挂 `JumpItemsRejected` 输出拒绝原因。后续多围栏分组改用空 `JumpTask` 作分隔线（系统原生支持，不依赖自定义分类）
 
 ## [1.0.0] - 2026-12-01
 
@@ -119,3 +128,4 @@
 [0.0.8]: https://github.com/highwindmx/fangcun/releases/tag/v0.0.8
 [0.0.9]: https://github.com/highwindmx/fangcun/releases/tag/v0.0.9
 [1.0.0]: https://github.com/highwindmx/fangcun/releases/tag/v1.0.0
+[1.0.1]: https://github.com/highwindmx/fangcun/releases/tag/v1.0.1
