@@ -515,7 +515,8 @@ namespace Fangcun
                     string path = fav.Path;
                     bool exists = Directory.Exists(path);
                     string name = string.IsNullOrWhiteSpace(fav.Name) ? FriendlyName(path) : fav.Name!;
-                    var item = new WinForms.ToolStripMenuItem(exists ? name : name + "（不存在）")
+                    var trash = GetTrashIcon();
+                    var item = new FavoriteMenuItem(exists ? name : name + "（不存在）", trash)
                     {
                         ToolTipText = path
                     };
@@ -524,20 +525,17 @@ namespace Fangcun
                         if (Directory.Exists(path)) OpenFolder(path);
                         else App.Notify($"文件夹不存在：{path}");
                     };
-                    var remove = new WinForms.ToolStripMenuItem("移出收藏");
-                    var trash = GetTrashIcon();
                     if (trash != null)
                     {
-                        remove.Image = trash;
-                        remove.ImageScaling = WinForms.ToolStripItemImageScaling.None;
-                        remove.DisplayStyle = WinForms.ToolStripItemDisplayStyle.Image;
-                        remove.Text = "";
-                        remove.ToolTipText = "移出收藏";
+                        item.RemoveClicked += (_, _) => RemoveFavorite(path);
                     }
-                    remove.Click += (_, _) => RemoveFavorite(path);
-                    item.DropDownItems.Add(remove);
-                    item.DropDown.ShowItemToolTips = true;
-                    TrackDropDown(item.DropDown);
+                    else
+                    {
+                        // 极端情况下拿不到系统图标：退回文字子菜单，保证仍能移除
+                        var remove = new WinForms.ToolStripMenuItem("移出收藏");
+                        remove.Click += (_, _) => RemoveFavorite(path);
+                        item.DropDownItems.Add(remove);
+                    }
                     menu.Items.Add(item);
                 }
             }
@@ -561,12 +559,61 @@ namespace Fangcun
             menu.Show(new Drawing.Point(pt.X, pt.Y));
         }
 
-        // 子菜单是独立的顶层下拉窗：打开/关闭时登记，供“点外部关闭”判断是否点在子菜单上
-        private static void TrackDropDown(WinForms.ToolStripDropDown? dd)
+        // 每个收藏项一行：左边文件夹名，右边一个垃圾篓图标；点名称打开，点垃圾篓移出收藏。
+        // 不用子菜单，避免多出一列图标边距/箭头把行撑宽。
+        private sealed class FavoriteMenuItem : WinForms.ToolStripMenuItem
         {
-            if (dd == null) return;
-            dd.Opened += (_, _) => { if (!_openMenus.Contains(dd)) _openMenus.Add(dd); };
-            dd.Closed += (_, _) => _openMenus.Remove(dd);
+            private const int TrashWidth = 22;
+            private const int TrashSize = 16;
+            private readonly Drawing.Image? _trash;
+            private bool _suppressClick;
+
+            public event EventHandler? RemoveClicked;
+
+            public FavoriteMenuItem(string text, Drawing.Image? trash) : base(text)
+            {
+                _trash = trash;
+                if (_trash != null) Padding = new WinForms.Padding(0, 0, TrashWidth, 0);
+            }
+
+            private Drawing.Rectangle TrashRect()
+                => new Drawing.Rectangle(
+                    Width - TrashWidth + (TrashWidth - TrashSize) / 2,
+                    (Height - TrashSize) / 2,
+                    TrashSize, TrashSize);
+
+            protected override void OnPaint(WinForms.PaintEventArgs e)
+            {
+                base.OnPaint(e);
+                if (_trash != null) e.Graphics.DrawImage(_trash, TrashRect());
+            }
+
+            protected override void OnMouseDown(WinForms.MouseEventArgs e)
+            {
+                _suppressClick = false;
+                base.OnMouseDown(e);
+            }
+
+            protected override void OnMouseUp(WinForms.MouseEventArgs e)
+            {
+                if (_trash != null && e.Button == WinForms.MouseButtons.Left && e.X >= Width - TrashWidth)
+                {
+                    _suppressClick = true;
+                    RemoveClicked?.Invoke(this, EventArgs.Empty);
+                    return;
+                }
+                base.OnMouseUp(e);
+            }
+
+            protected override void OnClick(EventArgs e)
+            {
+                if (_suppressClick)
+                {
+                    _suppressClick = false;
+                    return;
+                }
+                base.OnClick(e);
+            }
         }
 
         // 系统回收站小图标：给“移出收藏”当图标用，避免再引入图标资源文件

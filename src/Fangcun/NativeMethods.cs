@@ -415,7 +415,8 @@ namespace Fangcun
         public static extern IntPtr GetModuleHandle(string? lpModuleName);
 
         // 系统回收站图标（快收菜单“移出收藏”用）
-        public const int SIID_RECYCLER = 22;
+        // 注意：SHSTOCKICONID 里 SIID_RECYCLER = 31，不是 22（22 是“查找”的放大镜）
+        public const int SIID_RECYCLER = 31;
         public const uint SHGSI_ICON = 0x00000100;
         public const uint SHGSI_SMALLICON = 0x00000001;
 
