@@ -573,7 +573,6 @@ namespace Fangcun
             public FavoriteMenuItem(string text, Drawing.Image? trash) : base(text)
             {
                 _trash = trash;
-                if (_trash != null) Padding = new WinForms.Padding(0, 0, TrashWidth, 0);
             }
 
             private Drawing.Rectangle TrashRect()
@@ -585,7 +584,12 @@ namespace Fangcun
             protected override void OnPaint(WinForms.PaintEventArgs e)
             {
                 base.OnPaint(e);
-                if (_trash != null) e.Graphics.DrawImage(_trash, TrashRect());
+                if (_trash == null) return;
+                // 没有 Padding：菜单项宽度就是菜单宽度，图标画在右边缘内侧。
+                // 先用背景色盖住右侧 22px 内可能延伸过来的文字，再画回收站图标。
+                using (var brush = new Drawing.SolidBrush(Selected ? Drawing.SystemColors.Highlight : Drawing.SystemColors.Menu))
+                    e.Graphics.FillRectangle(brush, Width - TrashWidth, 0, TrashWidth, Height);
+                e.Graphics.DrawImage(_trash, TrashRect());
             }
 
             protected override void OnMouseDown(WinForms.MouseEventArgs e)
