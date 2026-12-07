@@ -15,6 +15,7 @@ namespace Fangcun
         public const int LVM_GETITEMTEXTW = LVM_FIRST + 46;      // 0x102E
         public const int LVM_GETITEMPOSITION = LVM_FIRST + 16;   // 0x1010
         public const int LVM_SETITEMPOSITION = LVM_FIRST + 15;   // 0x100F
+        public const int LVM_HITTEST = LVM_FIRST + 18;           // 0x1012
 
         public const uint LVIF_TEXT = 0x0001;
 
@@ -36,11 +37,18 @@ namespace Fangcun
         [DllImport("user32.dll", CharSet = CharSet.Auto)]
         public static extern int GetClassName(IntPtr hWnd, System.Text.StringBuilder lpClassName, int nMaxCount);
 
+        [DllImport("user32.dll", CharSet = CharSet.Auto)]
+        public static extern int GetWindowText(IntPtr hWnd, System.Text.StringBuilder lpString, int nMaxCount);
+
         [DllImport("user32.dll")]
         public static extern int GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
 
         [DllImport("user32.dll", CharSet = CharSet.Auto)]
         public static extern IntPtr SendMessage(IntPtr hWnd, int Msg, IntPtr wParam, IntPtr lParam);
+
+        // LVM_HITTEST 的同步重载：桌面图标命中测试需要回填 LVHITTESTINFO
+        [DllImport("user32.dll", CharSet = CharSet.Auto)]
+        public static extern IntPtr SendMessage(IntPtr hWnd, int Msg, IntPtr wParam, ref LVHITTESTINFO lParam);
 
         // 桌面 reparent / 边界命中测试
         public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
@@ -193,9 +201,28 @@ namespace Fangcun
         public static extern IntPtr SetCursor(IntPtr hCursor);
         public const int WM_LBUTTONDOWN = 0x0201;
         public const int WM_LBUTTONUP = 0x0202;
+        public const int WM_RBUTTONDOWN = 0x0204;
         // 全局低级鼠标钩子：监听全部线程的左键按下，用于“点击围栏外任意处即取消选中”
         public const int WH_MOUSE_LL = 14;
         public const int WM_MOUSEMOVE = 0x0200;
+
+        // 双击判定 / 空白处命中测试
+        public const uint GA_ROOT = 2;
+        public const int SM_CXDOUBLECLK = 36;
+        public const int SM_CYDOUBLECLK = 37;
+        public const int VK_SHIFT = 0x10;
+        public const int VK_CONTROL = 0x11;
+        public const int VK_MENU = 0x12;
+        [DllImport("user32.dll")]
+        public static extern IntPtr WindowFromPoint(POINT point);
+        [DllImport("user32.dll")]
+        public static extern IntPtr GetAncestor(IntPtr hWnd, uint gaFlags);
+        [DllImport("user32.dll")]
+        public static extern uint GetDoubleClickTime();
+        [DllImport("user32.dll")]
+        public static extern int GetSystemMetrics(int nIndex);
+        [DllImport("kernel32.dll")]
+        public static extern ulong GetTickCount64();
         public const int WM_NCLBUTTONDOWN = 0x00A1;
         public const int WM_NCLBUTTONUP = 0x00A2;
         public const int WM_NCLBUTTONDBLCLK = 0x00A3;
@@ -350,6 +377,17 @@ namespace Fangcun
             public int Y;
         }
 
+        // LVM_HITTEST 的输入/输出：iItem < 0 表示该点没有图标（桌面空白）
+        [StructLayout(LayoutKind.Sequential)]
+        public struct LVHITTESTINFO
+        {
+            public POINT pt;
+            public uint flags;
+            public int iItem;
+            public int iSubItem;
+            public int iGroup;
+        }
+
         // 全局低级鼠标钩子回调签名
         public delegate IntPtr HookProc(int nCode, IntPtr wParam, IntPtr lParam);
 
@@ -375,5 +413,27 @@ namespace Fangcun
 
         [DllImport("kernel32.dll", CharSet = CharSet.Auto, SetLastError = true)]
         public static extern IntPtr GetModuleHandle(string? lpModuleName);
+
+        // 系统回收站图标（快收菜单“移出收藏”用）
+        public const int SIID_RECYCLER = 22;
+        public const uint SHGSI_ICON = 0x00000100;
+        public const uint SHGSI_SMALLICON = 0x00000001;
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        public struct SHSTOCKICONINFO
+        {
+            public uint cbSize;
+            public IntPtr hIcon;
+            public int iSysImageIndex;
+            public int iIcon;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+            public string szPath;
+        }
+
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+        public static extern int SHGetStockIconInfo(int siid, uint uFlags, ref SHSTOCKICONINFO psii);
+
+        [DllImport("user32.dll")]
+        public static extern bool DestroyIcon(IntPtr hIcon);
     }
 }

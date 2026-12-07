@@ -52,7 +52,11 @@ namespace Fangcun
         public static ImageSource? GetIcon(string path, int iconIndex = -1, bool small = false)
         {
             if (string.IsNullOrEmpty(path)) return null;
-            string key = path + "|" + iconIndex + "|" + (small ? 1 : 0);
+            // 加入文件修改时间：快捷方式换目标/图标内容更新后（同一路径）缓存自动失效，
+            // 与 EnsureIconFile 的 mtime 口径一致，避免围栏内一直显示旧图标
+            string stamp = "";
+            try { if (File.Exists(path)) stamp = File.GetLastWriteTimeUtc(path).Ticks.ToString("x"); } catch { }
+            string key = path + "|" + iconIndex + "|" + (small ? 1 : 0) + "|" + stamp;
             if (Cache.TryGetValue(key, out var cached)) return cached;
             try
             {
@@ -125,9 +129,33 @@ namespace Fangcun
         /// 把 <paramref name="path"/> 的图标（可指定资源索引）导出成一个 .ico 缓存文件并返回其绝对路径。
         /// 同一路径 + 索引 + 文件修改时间只导一次；失败返回 null（调用方不要设置 IconResourcePath）。
         /// </summary>
+        // 缓存清理：以 mtime 为 key 会让快捷方式每次改动留下一个旧 ico，长期累积。
+        // 保守起见只删超过 60 天未访问的，且每次调用最多触发一次扫描（每小时），
+        // 避免误刚删正在用的图标（正在用的修改时间一定很近）。
+        private static DateTime _lastCacheSweep = DateTime.MinValue;
+        private static readonly TimeSpan CacheSweepInterval = TimeSpan.FromHours(1);
+        private static readonly TimeSpan CacheMaxAge = TimeSpan.FromDays(60);
+
+        private static void SweepStaleIcons()
+        {
+            try
+            {
+                if (DateTime.Now - _lastCacheSweep < CacheSweepInterval) return;
+                _lastCacheSweep = DateTime.Now;
+                if (!Directory.Exists(IconDir)) return;
+                var cutoff = DateTime.Now - CacheMaxAge;
+                foreach (var f in Directory.EnumerateFiles(IconDir, "*.ico"))
+                {
+                    try { if (File.GetLastWriteTime(f) < cutoff) File.Delete(f); } catch { }
+                }
+            }
+            catch { }
+        }
+
         public static string? EnsureIconFile(string path, int iconIndex = -1)
         {
             if (string.IsNullOrEmpty(path)) return null;
+            SweepStaleIcons();
             try
             {
                 // 用修改时间参与键：快捷方式换了图标/目标后 mtime 变化，缓存自动失效

@@ -58,6 +58,12 @@ dotnet publish "src\Fangcun\Fangcun.csproj" -c Release -r %RID% --self-contained
 if errorlevel 1 exit /b 1
 if not exist dist mkdir dist
 move /y "dist\_lite\Fangcun.exe" "dist\Fangcun-%RID%-lite.exe" >nul
+if errorlevel 1 (
+  echo ERROR: cannot replace dist\Fangcun-%RID%-lite.exe - it is running or locked.
+  echo Close Fangcun and retry. The freshly built exe was kept at dist\_lite\Fangcun.exe.
+  popd
+  exit /b 1
+)
 rmdir /s /q "dist\_lite"
 exit /b 0
 
@@ -74,6 +80,12 @@ dotnet publish "src\Fangcun\Fangcun.csproj" -c Release -r %RID% --self-contained
 if errorlevel 1 exit /b 1
 if not exist dist mkdir dist
 move /y "dist\_full\Fangcun.exe" "dist\Fangcun-%RID%-full.exe" >nul
+if errorlevel 1 (
+  echo ERROR: cannot replace dist\Fangcun-%RID%-full.exe - it is running or locked.
+  echo Close Fangcun and retry. The freshly built exe was kept at dist\_full\Fangcun.exe.
+  popd
+  exit /b 1
+)
 rmdir /s /q "dist\_full"
 exit /b 0
 

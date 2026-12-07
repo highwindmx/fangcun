@@ -70,6 +70,8 @@ namespace Fangcun
         private Binding? _bgBinding, _barBinding;
         // 拖动/缩放 debounce：自适应开启时，移动或缩放围栏后延迟 200ms 重算自适应（避免拖动每帧都 LockBits 采样壁纸卡顿）
         private readonly DispatcherTimer _tintDebounce = new() { Interval = TimeSpan.FromMilliseconds(200) };
+        // 抽屉 JumpList 刷新 debounce：条目增删或属性变化时批量合并，避免文件监视器批量变更反复写跳转列表
+        private readonly DispatcherTimer _drawerRefreshDebounce = new() { Interval = TimeSpan.FromMilliseconds(150) };
 
         // ---------- 主题预设（浅色/深色），值与"背景样式/栏底/字色"全套匹配 ----------
         // "主题"菜单按"当前 Style 颜色==哪套预设"决定勾选；都不是 → 判为自定义。
@@ -108,13 +110,14 @@ namespace Fangcun
                 else if (e.PropertyName == nameof(Fence.Overflow))
                     ApplyOverflowMode();
             };
-            // 围栏条目增删改/重排后，若它是任务栏抽屉的数据源，同步刷新系统 JumpList
-            _fence.Items.CollectionChanged += (_, _) =>
-            {
-                if (App.IsDrawerFence(_fence)) App.RefreshJumpList();
-            };
+            // 围栏条目增删改/重排，以及条目内部属性（重命名/换图标）变化后，若它是任务栏抽屉的数据源，
+            // 都要同步刷新系统 JumpList。用 150ms 节流避免文件监视器批量变更时反复写跳转列表。
+            _fence.Items.CollectionChanged += DrawerItemsOnCollectionChanged;
+            _drawerRefreshDebounce.Tick += (_, _) => { _drawerRefreshDebounce.Stop(); if (App.IsDrawerFence(_fence)) App.RefreshJumpList(); };
             // 旧配置迁移：快捷方式条目补上解析目标、显示名去掉 .lnk（启动后随 App.Save() 落盘，只跑一次）
             foreach (var it in _fence.Items) NormalizeItem(it);
+            // 迁移已完成，再挂属性订阅，避免启动时批量改属性触发无谓刷新
+            foreach (var it in _fence.Items) it.PropertyChanged += DrawerItemOnPropertyChanged;
             ApplyOverflowMode();
 
             // 随桌面自适应：勾选/取消时实时覆盖或还原背景；监听系统壁纸变更自动刷新
@@ -977,6 +980,32 @@ namespace Fangcun
 
         // 布局完成后再测真实可见条目数：枚举条目容器，任一轴越出 Scroller 视口者即被截断。
         // 同时统计向下（底部溢出）与向右（右侧溢出）两种截断，根除去"最右图标凭空消失却不计"的旧不对称。
+        // ---------- 抽屉 JumpList 刷新（条目增删 + 条目属性变化，统一走节流） ----------
+        private void DrawerItemsOnCollectionChanged(object? sender, System.Collections.Specialized.NotifyCollectionChangedEventArgs e)
+        {
+            // 新增条目挂属性订阅、移除条目退订，避免批量变更时重复挂载或泄漏
+            if (e.NewItems != null)
+                foreach (FenceItem it in e.NewItems) it.PropertyChanged += DrawerItemOnPropertyChanged;
+            if (e.OldItems != null)
+                foreach (FenceItem it in e.OldItems) it.PropertyChanged -= DrawerItemOnPropertyChanged;
+            ScheduleDrawerRefresh();
+        }
+
+        private void DrawerItemOnPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+        {
+            // 只有影响 JumpList 的字段才触发：显示名、路径、真实目标、图标路径/索引
+            if (e.PropertyName is nameof(FenceItem.DisplayName) or nameof(FenceItem.Path)
+                or nameof(FenceItem.TargetPath) or nameof(FenceItem.IconPath) or nameof(FenceItem.IconIndex))
+                ScheduleDrawerRefresh();
+        }
+
+        private void ScheduleDrawerRefresh()
+        {
+            if (!App.IsDrawerFence(_fence) || _closed) return;
+            _drawerRefreshDebounce.Stop();
+            _drawerRefreshDebounce.Start();
+        }
+
         private void ScheduleBadgeUpdate()
             => Scroller.Dispatcher.BeginInvoke(DispatcherPriority.Background, (Action)RefreshBadge);
 
@@ -1612,6 +1641,7 @@ namespace Fangcun
         private void MenuDelete_Click(object sender, RoutedEventArgs e)
         {
             App.Config.Fences.Remove(_fence);
+            App.OnFenceDeleted(_fence.Id);   // 若它在抽屉里：移除 id + 刷新 JumpList + 必要时收起任务栏图标
             App.Save();
             Close();
         }
@@ -1694,6 +1724,9 @@ namespace Fangcun
         private double _titleBarHeight = 26;
 
         public Fence Fence => _fence;
+
+        // 供 App 判断鼠标是否落在围栏上（收藏夹双击钩子排除围栏区域）
+        internal IntPtr Hwnd => _hwnd;
 
         // 真实可见性（Win32），供任务栏左键切换抽屉围栏显隐使用
         public bool IsDesktopVisible => _hwnd != IntPtr.Zero ? NativeMethods.IsWindowVisible(_hwnd) : IsVisible;

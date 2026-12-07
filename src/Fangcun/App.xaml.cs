@@ -26,30 +26,34 @@ namespace Fangcun
 
         // 所有存活围栏窗口实例（用于托盘"隐藏/显示所有围栏"）
         private static readonly List<FenceWindow> _windows = new();
-        private static bool _allHidden;
         public static void RegisterWindow(FenceWindow w) { lock (_windows) if (!_windows.Contains(w)) _windows.Add(w); }
         public static void UnregisterWindow(FenceWindow w) { lock (_windows) _windows.Remove(w); }
         private static FenceWindow[] SnapshotWindows() { lock (_windows) return _windows.ToArray(); }
 
-        // 托盘"隐藏/显示所有围栏"：点击一次全部隐藏，再点全部显示；文本随数量/状态刷新
+        // 托盘"隐藏/显示所有围栏"：状态一律从窗口【实际可见性】派生，不另存布尔。
+        // 之前用单一 _allHidden 标志，而左键任务栏(ToggleDrawerFencesVisibility)、新建围栏都会
+        // 改变实际显隐却不更新它，导致文案与真实状态矛盾（写着"显示所有围栏"却已有围栏可见）。
         private static void UpdateToggleAllItem(ToolStripMenuItem item)
         {
-            int n = SnapshotWindows().Length;
+            var wins = SnapshotWindows();
+            int n = wins.Length;
             item.Enabled = n > 0;
-            item.Text = _allHidden ? $"显示所有围栏（{n}）" : $"隐藏所有围栏（{n}）";
-            item.Checked = _allHidden;
+            bool allHidden = wins.Length > 0 && wins.All(w => !w.IsDesktopVisible);
+            item.Text = allHidden ? $"显示所有围栏（{n}）" : $"隐藏所有围栏（{n}）";
+            item.Checked = allHidden;
         }
 
         private static void ToggleAllFences()
         {
             var wins = SnapshotWindows();
             if (wins.Length == 0) return;
-            _allHidden = !_allHidden;
+            // 与左键任务栏同语义：只要有任一可见就全部隐藏；全隐藏时全部显示
+            bool show = !wins.Any(w => w.IsDesktopVisible);
             foreach (var w in wins)
             {
-                try { w.SetDesktopVisible(!_allHidden); } catch { }
+                try { w.SetDesktopVisible(show); } catch { }
             }
-            Log(_allHidden ? "已隐藏所有围栏" : "已显示所有围栏");
+            Log(show ? "已显示所有围栏" : "已隐藏所有围栏");
         }
 
         public App()
@@ -114,6 +118,7 @@ namespace Fangcun
 
                 SetupTray();
                 SetupTaskbarDrawer();
+                FavoritesMenu.Initialize();
                 Fangcun.Xichuang.Launcher.Initialize();
             }
             catch (Exception ex)
@@ -124,7 +129,7 @@ namespace Fangcun
         }
 
         private static readonly object _logLock = new();
-        private static void Log(string msg)
+        internal static void Log(string msg)
         {
             try
             {
@@ -165,7 +170,9 @@ namespace Fangcun
                 // 托盘这里只管"任务栏图标本身要不要显示"；抽屉内容用围栏「…」菜单的「加入抽屉」维护。
                 var drawerIcon = new ToolStripMenuItem("显示/隐藏任务栏抽屉");
                 drawerIcon.ToolTipText = "控制任务栏上是否显示方寸图标（抽屉入口）；抽屉里放哪些围栏，在围栏「…」菜单里勾「加入抽屉」";
-                menu.Opening += (_, _) => drawerIcon.Checked = IsTaskbarDrawerVisible;
+                // 勾选反映"用户意图"（配置开关），与实际是否挂出图标解耦：开关开着但抽屉无围栏时图标不显示，
+                // 勾选仍应为真，否则点与不点都写成 true，开关永远关不掉
+                menu.Opening += (_, _) => drawerIcon.Checked = Config.TaskbarDrawerEnabled;
                 drawerIcon.Click += (_, _) => ToggleTaskbarDrawer();
 
                 // 隐藏/显示所有围栏（文本随围栏数量与当前状态刷新，见 menu.Opening）
@@ -175,6 +182,21 @@ namespace Fangcun
                 menu.Items.Add(toggleAll);
                 // 抽屉开关紧跟在"隐藏所有围栏"下方（两者都是桌面可见性相关）
                 menu.Items.Add(drawerIcon);
+
+                // 类 Listary：桌面/资源管理器空白处双击弹出“快收”。默认开启，可随时从托盘关掉。
+                var favDbl = new ToolStripMenuItem("快收")
+                {
+                    CheckOnClick = true,
+                    Checked = Config.FavoritesDoubleClickEnabled,
+                    ToolTipText = "快收：在桌面或资源管理器空白处双击，弹出收藏夹菜单"
+                };
+                favDbl.CheckedChanged += (_, _) =>
+                {
+                    Config.FavoritesDoubleClickEnabled = favDbl.Checked;
+                    Save();
+                    FavoritesMenu.SetEnabled(favDbl.Checked);
+                };
+                menu.Items.Add(favDbl);
 
                 menu.Items.Add(new ToolStripSeparator());
                 var xcGather = new ToolStripMenuItem("栖窗（集）");
@@ -211,6 +233,14 @@ namespace Fangcun
         {
             try
             {
+                // 存量配置（旧版按"先加入优先"写入）也可能超额：启动时按同一规则淘汰，
+                // 否则老用户会一直遇到"菜单打勾但抽屉里看不到"的怪现象。
+                var evicted = EvictOverflowDrawerFences();
+                if (evicted.Count > 0)
+                {
+                    Save();
+                    Log($"抽屉启动时清理超额围栏：{string.Join("、", evicted)}");
+                }
                 ApplyDrawerVisibility();
                 RefreshJumpList();
                 Log($"任务栏抽屉初始化：{Config.TaskbarDrawerFenceIds.Count} 个围栏，图标{(IsTaskbarDrawerVisible ? "已显示" : "隐藏")}");
@@ -221,17 +251,32 @@ namespace Fangcun
             }
         }
 
-        /// <summary>抽屉里的围栏（按加入顺序，跳过已被删除的）。空 = 抽屉没有任何条目。</summary>
+        /// <summary>
+        /// 抽屉里的围栏（**最新加入的排最前**，跳过已被删除/重复的）。空 = 抽屉没有任何条目。
+        /// 顺序即系统跳转列表的占位优先级：名额有限时新加入的先拿，旧的被整组淘汰。
+        /// </summary>
         public static List<Fence> DrawerFences()
         {
             var list = new List<Fence>();
-            foreach (var id in Config.TaskbarDrawerFenceIds)
+            for (int i = Config.TaskbarDrawerFenceIds.Count - 1; i >= 0; i--)
             {
+                var id = Config.TaskbarDrawerFenceIds[i];
                 var f = Config.Fences.FirstOrDefault(x => x.Id == id);
-                if (f != null) list.Add(f);
+                if (f != null && !list.Any(x => x.Id == f.Id)) list.Add(f);
             }
             return list;
         }
+
+        // 与 RefreshJumpList 共用的"有效条目"判定：路径或解析后的快捷方式目标必须真实存在。
+        private static bool HasUsablePath(FenceItem item)
+        {
+            bool Exists(string? p) => !string.IsNullOrEmpty(p) && (File.Exists(p) || Directory.Exists(p));
+            return Exists(item.Path) || Exists(item.TargetPath);
+        }
+
+        // 单个围栏最多能贡献的条数（截断到系统上限；单组超限时仍显示前 N 条）
+        private static int DrawerItemCount(Fence fence)
+            => Math.Min(fence.Items.Count(i => !i.IsEllipsis && HasUsablePath(i)), MaxDrawerItems);
 
         public static bool IsDrawerFence(Fence fence) => Config.TaskbarDrawerFenceIds.Contains(fence.Id);
 
@@ -260,6 +305,28 @@ namespace Fangcun
             catch (Exception ex) { Log($"MigrateDrawerConfig 失败: {ex.Message}"); }
         }
 
+        /// <summary>
+        /// 抽屉名额按「最新加入优先」整组分配。放不下的旧围栏直接移出抽屉，
+        /// 避免"菜单打勾却不显示"的欺骗状态。返回被移出的围栏标题。
+        /// </summary>
+        private static List<string> EvictOverflowDrawerFences()
+        {
+            int used = 0;
+            var evictIds = new List<string>();
+            // DrawerFences() 已是新加入优先，与 RefreshJumpList 的占位顺序完全一致
+            foreach (var fence in DrawerFences())
+            {
+                int need = DrawerItemCount(fence);
+                if (need == 0) continue;
+                int sep = used > 0 ? 1 : 0;   // 组间分隔线也占一个系统名额
+                if (used + sep + need > MaxDrawerItems) { evictIds.Add(fence.Id); continue; }
+                used += sep + need;
+            }
+            if (evictIds.Count > 0)
+                Config.TaskbarDrawerFenceIds = Config.TaskbarDrawerFenceIds.Where(x => !evictIds.Contains(x)).ToList();
+            return evictIds.Select(x => Config.Fences.FirstOrDefault(f => f.Id == x)?.Title ?? x).ToList();
+        }
+
         // 围栏菜单「加入抽屉」：勾上=加入，取消=移出。不再"回退到第一个围栏"，
         // 全部取消后抽屉就是空的（任务栏图标也随之消失）。
         public static void ToggleDrawerFence(string id)
@@ -280,26 +347,46 @@ namespace Fangcun
                 nowIn = true;
                 if (wasEmpty) Config.TaskbarDrawerEnabled = true;   // 首次加入时自动亮起任务栏图标
             }
+
+            // 新加入的优先占位；超额时旧围栏整组淘汰，绝不留"勾着但不显示"
+            List<string> evicted = nowIn ? EvictOverflowDrawerFences() : new List<string>();
             Save();
             ApplyDrawerVisibility();
             RefreshJumpList();
-            Log($"抽屉{(nowIn ? "加入" : "移出")}「{fence.Title}」，当前 {Config.TaskbarDrawerFenceIds.Count} 个围栏");
+            Log($"抽屉{(nowIn ? "加入" : "移出")}「{fence.Title}」，当前 {Config.TaskbarDrawerFenceIds.Count} 个围栏"
+                + (evicted.Count > 0 ? $"，已满额自动移出：{string.Join("、", evicted)}" : ""));
+            if (evicted.Count > 0)
+                _tray?.ShowBalloonTip(6000, "方寸",
+                    $"抽屉最多显示 {MaxDrawerItems} 项，已自动移出「{string.Join("、", evicted)}」以容纳「{fence.Title}」。",
+                    ToolTipIcon.Info);
         }
 
         // 任务栏图标是否存在 —— 宿主窗口可见时才有任务栏按钮
         public static bool IsTaskbarDrawerVisible => _drawer != null && _drawer.IsVisible;
 
-        /// <summary>托盘「显示/隐藏任务栏抽屉」：只控制任务栏上那个方寸图标显不显示。</summary>
+        /// <summary>托盘「显示/隐藏任务栏抽屉」：只控制任务栏上那个方寸图标显不显示。
+        /// 关键：取反基准必须是【配置开关】而不是实际可见性——当"开关开着但抽屉无围栏"时，
+        /// 实际可见性恒为 false，若按它取反会把开关永远写成 true，导致开关关不掉、气泡反复弹。</summary>
         public static void ToggleTaskbarDrawer()
         {
-            Config.TaskbarDrawerEnabled = !IsTaskbarDrawerVisible;
+            Config.TaskbarDrawerEnabled = !Config.TaskbarDrawerEnabled;
             Save();
             ApplyDrawerVisibility();
             bool shown = IsTaskbarDrawerVisible;
-            Log($"任务栏抽屉图标 → {(shown ? "显示" : "隐藏")}");
+            Log($"任务栏抽屉图标 → {(Config.TaskbarDrawerEnabled ? "显示" : "隐藏")}（实际{(shown ? "已显示" : "未显示")}）");
             // 想显示却没有内容时任务栏不会出现图标，给一次明确提示，免得以为开关坏了
             if (Config.TaskbarDrawerEnabled && !shown)
                 _tray?.ShowBalloonTip(4000, "方寸", "抽屉里还没有围栏。右键任意围栏标题栏，勾选「加入抽屉」。", ToolTipIcon.Info);
+        }
+
+        /// <summary>围栏被删除时联动抽屉：从抽屉列表移除、刷新 JumpList、必要时收起任务栏图标。
+        /// 不这样做的话运行期 JumpList 会残留该围栏条目，且最后一个抽屉围栏被删后图标不消失（要重启才清）。</summary>
+        public static void OnFenceDeleted(string id)
+        {
+            if (!Config.TaskbarDrawerFenceIds.Remove(id)) return;
+            RefreshJumpList();
+            ApplyDrawerVisibility();
+            Log($"围栏删除：已从抽屉移除，剩余 {Config.TaskbarDrawerFenceIds.Count} 个围栏");
         }
 
         // 按"开关 + 是否有内容"决定宿主窗口显隐。没加入任何围栏时不挂图标（避免首启一个空图标）。
@@ -383,16 +470,25 @@ namespace Fangcun
                     Log($"JumpItemsRemovedByUser: {e.RemovedItems.Count} 项");
 
                 int added = 0;
+                int separators = 0;
                 foreach (var fence in fences)
                 {
-                    if (added >= MaxDrawerItems) break;
-                    var items = fence.Items.Where(i => !i.IsEllipsis).ToList();
-                    if (items.Count == 0) continue;
-                    if (added > 0) list.JumpItems.Add(new JumpTask());   // 围栏之间的分隔线
-
-                    foreach (var item in items)
+                    var items = fence.Items.Where(i => !i.IsEllipsis && HasUsablePath(i)).ToList();
+                    int need = Math.Min(items.Count, MaxDrawerItems);
+                    if (need == 0) continue;
+                    // 整组准入：放不下整组就整组跳过，绝不让后一个围栏只露出半截条目。
+                    // 分隔线也占系统名额，必须一起算（与 EvictOverflowDrawerFences 同口径）。
+                    int sep = added > 0 ? 1 : 0;
+                    if (added + sep + need > MaxDrawerItems) continue;
+                    if (sep > 0)
                     {
-                        if (added >= MaxDrawerItems) break;
+                        list.JumpItems.Add(new JumpTask());
+                        separators++;
+                    }
+
+                    for (int n = 0; n < need; n++)
+                    {
+                        var item = items[n];
                         string app = item.Path;
                         if ((string.IsNullOrEmpty(app) || (!File.Exists(app) && !Directory.Exists(app)))
                             && !string.IsNullOrEmpty(item.TargetPath)
@@ -442,11 +538,14 @@ namespace Fangcun
 
                 if (added == 0)
                 {
-                    Log($"RefreshJumpList: 抽屉为空（围栏 {fences.Count} 个），跳过写入");
+                    // 主动写一个空列表清掉旧 JumpList。否则最后一个围栏移出/条目全失效后，
+                    // 系统里仍残留旧跳转列表（宿主 Hide 只是掩盖，重启/删项场景会露出旧条目）。
+                    JumpList.SetJumpList(Current, list);
+                    Log($"RefreshJumpList: 抽屉为空（围栏 {fences.Count} 个），已清空旧跳转列表");
                     return;
                 }
                 JumpList.SetJumpList(Current, list);
-                Log($"RefreshJumpList: 围栏 {fences.Count} 个, 条目 {added} 项, 提交 {list.JumpItems.Count} 项（含分隔线）");
+                Log($"RefreshJumpList: 围栏 {fences.Count} 个, 条目 {added} 项, 提交 {list.JumpItems.Count} 项（含 {separators} 分隔线）");
             }
             catch (Exception ex)
             {
@@ -514,6 +613,7 @@ namespace Fangcun
             try { _drawer?.Close(); } catch { }   // 置 IsShuttingDown 后 OnClosing 不再拦截
             // 退出前把栖窗快照写盘（名字 + 布局 + 成员窗口身份），下次启动才能恢复
             try { Fangcun.Xichuang.Launcher.Shutdown(); } catch { }
+            try { FavoritesMenu.Shutdown(); } catch { }
             _tray?.Dispose();
             if (_ownsMutex) _mutex?.ReleaseMutex();
             _mutex?.Dispose();
@@ -521,6 +621,27 @@ namespace Fangcun
         }
 
         public static void Save() => Persistence.Save(Config);
+
+        // 收藏夹双击钩子用：屏幕物理像素点是否落在任一可见围栏上。
+        // 围栏内部不算“桌面/资源管理器空白”，避免在围栏上双击也弹收藏夹。
+        public static bool IsPointOverVisibleFence(int x, int y)
+        {
+            foreach (var w in SnapshotWindows())
+            {
+                try
+                {
+                    if (!w.IsDesktopVisible) continue;
+                    if (NativeMethods.GetWindowRect(w.Hwnd, out var r)
+                        && x >= r.Left && x <= r.Right && y >= r.Top && y <= r.Bottom)
+                        return true;
+                }
+                catch { }
+            }
+            return false;
+        }
+
+        internal static void Notify(string text)
+            => _tray?.ShowBalloonTip(2500, "方寸", text, ToolTipIcon.Info);
 
         // 防止历史版本把围栏坐标写成离屏/污染值（-2106 / 106x63）跑到屏外看不见。
         // 多显示器两级记忆：

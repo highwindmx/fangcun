@@ -33,7 +33,18 @@ namespace Fangcun
 
     public class FenceItem : ViewModelBase
     {
-        public string Path { get; set; } = "";
+        private string _path = "";
+        public string Path
+        {
+            get => _path;
+            set
+            {
+                if (_path == value) return;
+                _path = value;
+                OnPropertyChanged();
+                OnPropertyChanged(nameof(IconSource));   // 重命名换路径后图标按新路径重取
+            }
+        }
 
         private string? _targetPath;
 
@@ -207,8 +218,6 @@ namespace Fangcun
         // 监视模式：后缀筛选（如 "txt" / "*.txt;*.png" / 留空=全部），分号或逗号分隔，忽略大小写与前后空白
         public string WatchFilter { get; set; } = "";
 
-        public int Monitor { get; set; } = 0;
-
         // 跨显示器记忆：所属显示器稳定标识(DeviceName, 如 \\.\DISPLAY2) + 相对该显示器工作区左上角的偏移。
         // 与绝对坐标 X/Y 解耦——副屏拔掉时不覆盖记忆，插回时据此还原；旧 config 无此字段则留空，等同无记忆。
         public string? ScreenId { get; set; }
@@ -229,9 +238,22 @@ namespace Fangcun
         public ObservableCollection<FenceItem> Items { get => _items; set { _items = value; OnPropertyChanged(); } }
     }
 
+    // 双击空白处弹出的收藏夹条目：只记真实文件夹路径与显示名
+    public class FavoriteFolder
+    {
+        public string Path { get; set; } = "";
+        public string? Name { get; set; }
+    }
+
     public class AppConfig
     {
         public ObservableCollection<Fence> Fences { get; set; } = new();
+
+        // 收藏夹（桌面/资源管理器空白处双击弹出）
+        public List<FavoriteFolder> FavoriteFolders { get; set; } = new();
+
+        // 是否启用“双击空白处显示收藏夹”。旧配置无此字段时默认开启。
+        public bool FavoritesDoubleClickEnabled { get; set; } = true;
 
         // 任务栏抽屉包含哪些围栏（按加入顺序），空集合 = 抽屉里没有任何条目。
         // 首次使用默认为空——不再"至少回退到第一个围栏"，否则取消加入后条目仍然在。
