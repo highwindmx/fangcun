@@ -522,14 +522,16 @@ namespace Fangcun
                     };
                     item.Click += (_, _) =>
                     {
+                        // 不依赖 ToolStripItem 的 MouseUp：直接按点击位置判断是否落在行尾回收站上
+                        if (trash != null && item.HitTestTrash(menu.PointToClient(WinForms.Cursor.Position)))
+                        {
+                            RemoveFavorite(path);
+                            return;
+                        }
                         if (Directory.Exists(path)) OpenFolder(path);
                         else App.Notify($"文件夹不存在：{path}");
                     };
-                    if (trash != null)
-                    {
-                        item.RemoveClicked += (_, _) => RemoveFavorite(path);
-                    }
-                    else
+                    if (trash == null)
                     {
                         // 极端情况下拿不到系统图标：退回文字子菜单，保证仍能移除
                         var remove = new WinForms.ToolStripMenuItem("移出收藏");
@@ -566,13 +568,17 @@ namespace Fangcun
             private const int TrashWidth = 22;
             private const int TrashSize = 16;
             private readonly Drawing.Image? _trash;
-            private bool _suppressClick;
-
-            public event EventHandler? RemoveClicked;
 
             public FavoriteMenuItem(string text, Drawing.Image? trash) : base(text)
             {
                 _trash = trash;
+            }
+
+            public bool HitTestTrash(Drawing.Point menuClientPoint)
+            {
+                var b = Bounds;
+                return menuClientPoint.X >= b.Right - TrashWidth && menuClientPoint.X <= b.Right
+                    && menuClientPoint.Y >= b.Top && menuClientPoint.Y <= b.Bottom;
             }
 
             private Drawing.Rectangle TrashRect()
@@ -590,33 +596,6 @@ namespace Fangcun
                 using (var brush = new Drawing.SolidBrush(Selected ? Drawing.SystemColors.Highlight : Drawing.SystemColors.Menu))
                     e.Graphics.FillRectangle(brush, Width - TrashWidth, 0, TrashWidth, Height);
                 e.Graphics.DrawImage(_trash, TrashRect());
-            }
-
-            protected override void OnMouseDown(WinForms.MouseEventArgs e)
-            {
-                _suppressClick = false;
-                base.OnMouseDown(e);
-            }
-
-            protected override void OnMouseUp(WinForms.MouseEventArgs e)
-            {
-                if (_trash != null && e.Button == WinForms.MouseButtons.Left && e.X >= Width - TrashWidth)
-                {
-                    _suppressClick = true;
-                    RemoveClicked?.Invoke(this, EventArgs.Empty);
-                    return;
-                }
-                base.OnMouseUp(e);
-            }
-
-            protected override void OnClick(EventArgs e)
-            {
-                if (_suppressClick)
-                {
-                    _suppressClick = false;
-                    return;
-                }
-                base.OnClick(e);
             }
         }
 
