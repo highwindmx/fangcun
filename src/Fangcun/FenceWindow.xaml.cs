@@ -42,9 +42,7 @@ namespace Fangcun
         // Windows 贴靠/最大化/显示器迁移等会绕过 WM_SIZING 直接改窗口矩形，导致"配置没变但窗口变大"。
         private bool _sizeGuardArmed;            // Loaded 之后才启用，避开初始化布局的中间尺寸
         private bool _sizeGuardBusy;             // 正在按配置恢复，防止 SizeChanged 递归
-        // 全局鼠标钩子（WH_MOUSE_LL）：点击围栏外任意处即取消选中。delegate 需保留引用防 GC。
-        private NativeMethods.HookProc? _mouseProc;
-        private IntPtr _mouseHook = IntPtr.Zero;
+        // 点击围栏外取消选中由 App 层的【单一全局鼠标钩子】统一分发（原来每个围栏各装一条 WH_MOUSE_LL）。
         // 监视模式：文件夹监视器（FileSystemWatcher）。仅 SyncMode==Watch 时启用。
         private FileSystemWatcher? _watcher;
 
@@ -197,12 +195,10 @@ namespace Fangcun
             HwndSource.FromHwnd(_hwnd).AddHook(HwndHook);
             ApplyLayerMode();            // 按 LayerMode 应用 owner / Topmost / 不激活 / z 序（内部按需 reparent 到桌面）
             ApplySyncMode();             // 按 SyncMode 启动/关闭文件夹监视（重启恢复时若配置为监视则自动接管）
-            InstallGlobalMouseHook();    // 点击围栏外任意处取消选中
             // 多显示器插拔：副屏插回时自动把本围栏还原到其记忆的相对位置（无需重启）
             Microsoft.Win32.SystemEvents.DisplaySettingsChanged += SystemEvents_DisplaySettingsChanged;
             Closed += (_, _) =>
             {
-                UninstallGlobalMouseHook();
                 DisposeWatcher();
                 Microsoft.Win32.SystemEvents.DisplaySettingsChanged -= SystemEvents_DisplaySettingsChanged;
             };
@@ -314,13 +310,19 @@ namespace Fangcun
             Top = wa.Top + relY;
             if (Left < wa.Left) Left = wa.Left + 8;
             if (Top < wa.Top) Top = wa.Top + 8;
-            if (Left + Width > wa.Right) Left = wa.Right - Width - 8;
-            if (Top + Height > wa.Bottom) Top = wa.Bottom - Height - 8;
+            // 夹取必须用【配置尺寸】而非运行时 Width/Height：DPI 变更瞬间 WPF 会把 DIP 尺寸乘缩放比，
+            // 用被污染的值夹取会把位置也算歪（表现为拔插后围栏位置跟着跑）。
+            double cfgW = _fence.Width, cfgH = _fence.Collapsed ? _titleBarHeight : _fence.Height;
+            if (Left + cfgW > wa.Right) Left = wa.Right - cfgW - 8;
+            if (Top + cfgH > wa.Bottom) Top = wa.Bottom - cfgH - 8;
             _fence.X = Left;
             _fence.Y = Top;
             Save();
             // 自适应开启时，跨屏移动后重算背景
             if (_fence.Style.UseWallpaperTint) { _tintDebounce.Stop(); _tintDebounce.Start(); }
+            // 显示变更后系统可能继续调整窗口矩形，延后再守护一次（此时 DPICHANGED 已处理完）
+            Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background,
+                (Action)EnforceConfiguredSize);
         }
 
         // 窗口是否已经落在所有显示器的工作区之外（拔屏后系统没搬或搬歪的场景）
@@ -541,38 +543,15 @@ namespace Fangcun
             ApplySyncMode();
         }
 
-        // ---------- 点击围栏外取消选中（全局低级鼠标钩子）----------
+        // ---------- 点击围栏外取消选中 ----------
         // 围栏是 WS_EX_NOACTIVATE（点击不抢焦点），所以点击外部不会触发 Deactivated，只能靠全局钩子。
-        // 钩子收到 WM_LBUTTONDOWN 时取屏幕物理像素坐标，与 GetWindowRect 比较：落在围栏矩形外即清空选区。
-        private void InstallGlobalMouseHook()
+        // 钩子已收敛到 App 层单例（一个进程只装一条 WH_MOUSE_LL），这里只提供本窗口的判定入口。
+        public void ClearSelectionIfOutside(int screenX, int screenY)
         {
-            _mouseProc = MouseHookProc;
-            _mouseHook = NativeMethods.SetWindowsHookEx(
-                NativeMethods.WH_MOUSE_LL, _mouseProc,
-                NativeMethods.GetModuleHandle(null), 0);
-        }
-
-        private void UninstallGlobalMouseHook()
-        {
-            if (_mouseHook != IntPtr.Zero)
-            {
-                NativeMethods.UnhookWindowsHookEx(_mouseHook);
-                _mouseHook = IntPtr.Zero;
-                _mouseProc = null;
-            }
-        }
-
-        private IntPtr MouseHookProc(int nCode, IntPtr wParam, IntPtr lParam)
-        {
-            if (nCode >= 0 && wParam.ToInt32() == NativeMethods.WM_LBUTTONDOWN && _mouseHook != IntPtr.Zero)
-            {
-                var hs = Marshal.PtrToStructure<NativeMethods.MSLLHOOKSTRUCT>(lParam);
-                NativeMethods.GetWindowRect(_hwnd, out NativeMethods.RECT r);
-                bool inside = hs.pt.X >= r.Left && hs.pt.X <= r.Right && hs.pt.Y >= r.Top && hs.pt.Y <= r.Bottom;
-                if (!inside && _fence.Items.Any(x => x.IsSelected))
-                    Dispatcher.BeginInvoke((Action)ClearSelection);
-            }
-            return NativeMethods.CallNextHookEx(_mouseHook, nCode, wParam, lParam);
+            if (_hwnd == IntPtr.Zero || !_fence.Items.Any(x => x.IsSelected)) return;
+            NativeMethods.GetWindowRect(_hwnd, out NativeMethods.RECT r);
+            bool inside = screenX >= r.Left && screenX <= r.Right && screenY >= r.Top && screenY <= r.Bottom;
+            if (!inside) Dispatcher.BeginInvoke((Action)ClearSelection);
         }
 
         // ---------- 桌面常驻：把窗口 owner 设为桌面 SHELLDLL_DefView（Win+D 不隐藏） ----------
@@ -735,13 +714,36 @@ namespace Fangcun
             Width = _fence.Width;
             Height = _fence.Height;
             // 等布局把恢复后的尺寸落定再解锁，避免同一轮 SizeChanged 反复进入
-            Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.ApplicationIdle,
-                (Action)(() => _sizeGuardBusy = false));
+            // 原用 ApplicationIdle 解锁：显示变更风暴中该优先级可能长时间不到来，守护被 _sizeGuardBusy 卡死。
+            // 改为一次性 120ms 定时器，任何情况下都能解锁。
+            var unlock = new DispatcherTimer(TimeSpan.FromMilliseconds(120),
+                System.Windows.Threading.DispatcherPriority.Background,
+                (s, _) => { (s as DispatcherTimer)?.Stop(); _sizeGuardBusy = false; },
+                Dispatcher);
+            unlock.Start();
         }
 
         // ---------- WndProc 钩子：原生缩放 / 原生移动 / 双击重命名 ----------
         private IntPtr HwndHook(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
         {
+            if (msg == NativeMethods.WM_DPICHANGED)
+            {
+                // 围栏尺寸以配置为唯一权威。HDMI 拔插时 WPF 为保持物理像素会把 DIP 尺寸乘 DPI 比，
+                // 不采纳 lParam 的建议矩形；等 WPF 处理完本消息后按配置恢复，避免肉眼可见的跳变。
+                Log($"WM_DPICHANGED '{_fence.Title}': 配置 {_fence.Width:F1}x{_fence.Height:F1}，忽略系统建议矩形");
+                Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Loaded, (Action)(() =>
+                {
+                    if (_closed || _fence.Collapsed) return;
+                    if (Math.Abs(Width - _fence.Width) > 1.5 || Math.Abs(Height - _fence.Height) > 1.5)
+                    {
+                        Log($"WM_DPICHANGED 恢复 '{_fence.Title}': {Width:F1}x{Height:F1} -> {_fence.Width:F1}x{_fence.Height:F1}");
+                        Width = _fence.Width;
+                        Height = _fence.Height;
+                    }
+                }));
+                // 不设 handled：让 WPF 照常更新 DPI 相关资源（字体/主题画笔）
+            }
+
             // 用户拖拽【边缘缩放】的生命周期：由 WM_SIZING 标记，退出时落盘一次。
             // 关键：WM_ENTERSIZEMOVE/EXITSIZEMOVE 在【移动】窗口时也发——把围栏拖到副屏时
             // 系统夹取/跨屏重算引起的尺寸变化曾被当成用户设定写回，这正是「副屏围栏自己变大」的根因。
@@ -899,27 +901,19 @@ namespace Fangcun
                 // 围栏屏幕矩形（Left/Top 即屏幕坐标，主屏原点 0,0）。围栏 reparent 到桌面后可能为父相对负坐标，
                 // 用当前屏幕位置即可；若在屏外 WallpaperTint.Compute 会自动退回整图平均。
                 var rect = new Rect(Left, Top, ActualWidth, ActualHeight);
-                var bg = WallpaperTint.Compute(rect);
-                var bar = WallpaperTint.ComputeBar(rect);
-                if (bg != null)
-                {
-                    FadeBackground(_bgBinding, RootBorder, BackgroundProperty, bg);
-                    if (_fence.Style.BgColor != bg) _fence.Style.BgColor = bg; // 触发绑定（淡入结束复原后反映此值）
-                }
-                if (bar != null)
-                {
-                    FadeBackground(_barBinding, TitleBar, BackgroundProperty, bar);
-                    if (_fence.Style.TitleBarColor != bar) _fence.Style.TitleBarColor = bar;
-                }
-                // 字体颜色按【玻璃灰度】判黑/白（而非原始壁纸亮度）：字体实际叠在玻璃上，
-                // 栏底玻璃=v*0.82 比背景更暗，故标题字单独用栏底玻璃判定，深栏底必出白字，
-                // 根除"整块偏亮判黑字、压暗栏底后看不清"的问题（缺陷1）。
-                var ink = WallpaperTint.ComputeInk(rect);
-                if (ink.HasValue)
-                {
-                    if (_fence.Style.ItemColor != ink.Value.BodyInk) _fence.Style.ItemColor = ink.Value.BodyInk;
-                    if (_fence.Style.TitleColor != ink.Value.BarInk) _fence.Style.TitleColor = ink.Value.BarInk;
-                }
+                // 一次采样算齐背景/栏底/字色：原实现三次调用各自加载整张壁纸（4K 约 33MB×3），
+                // 现由缓存位图 + SampleLumaOnce 一次完成，瞬时分配从约 100MB 降到零大数组。
+                var luma = WallpaperTint.SampleLumaOnce(rect);
+                if (!luma.HasValue) return;
+                var bg = WallpaperTint.GlassFromLuma(luma.Value, isBar: false);
+                var bar = WallpaperTint.GlassFromLuma(luma.Value, isBar: true);
+                var ink = WallpaperTint.InkFromLuma(luma.Value);
+                FadeBackground(_bgBinding, RootBorder, BackgroundProperty, bg);
+                if (_fence.Style.BgColor != bg) _fence.Style.BgColor = bg; // 触发绑定（淡入结束复原后反映此值）
+                FadeBackground(_barBinding, TitleBar, BackgroundProperty, bar);
+                if (_fence.Style.TitleBarColor != bar) _fence.Style.TitleBarColor = bar;
+                if (_fence.Style.ItemColor != ink.BodyInk) _fence.Style.ItemColor = ink.BodyInk;
+                if (_fence.Style.TitleColor != ink.BarInk) _fence.Style.TitleColor = ink.BarInk;
                 _lastTintSig = WallpaperTint.GetWallpaperSignature(); // 记录当前壁纸签名，供心跳轮询比对
                 Save();
             }

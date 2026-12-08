@@ -225,39 +225,34 @@ namespace Fangcun
         }
 
         // ---------- 桌面空白 ----------
+        // 【禁用跨进程 LVM_HITTEST】桌面 SysListView32 属于 explorer.exe，
+        // 曾实测 SendMessage(lv, LVM_HITTEST, ref hit) 导致 explorer 在 comctl32.dll 0xc0000005 崩溃
+        // （桌面一黑重启）。任何跨进程传本地结构体指针的消息都不能用。
+        // 改用 UI Automation 只读遍历：命中图标(ListItem/DataItem) → 非空白；
+        // 命中列表容器(SysListView32/List) → 空白；不确定 → 不弹（宁可不弹也不误触）。
         private static bool IsDesktopBlank(NativeMethods.POINT screenPt)
         {
-            IntPtr lv = FindDesktopListView();
-            if (lv == IntPtr.Zero) return false;
-            if (!NativeMethods.GetWindowRect(lv, out var r)) return false;
-            if (screenPt.X < r.Left || screenPt.X >= r.Right || screenPt.Y < r.Top || screenPt.Y >= r.Bottom)
-                return false;
-
-            var pt = new NativeMethods.POINT { X = screenPt.X, Y = screenPt.Y };
-            if (!NativeMethods.ScreenToClient(lv, ref pt)) return false;
-            var hit = new NativeMethods.LVHITTESTINFO { pt = pt };
-            NativeMethods.SendMessage(lv, NativeMethods.LVM_HITTEST, IntPtr.Zero, ref hit);
-            return hit.iItem < 0;
-        }
-
-        private static IntPtr FindDesktopListView()
-        {
-            var progman = NativeMethods.FindWindow("Progman", null);
-            var defView = IntPtr.Zero;
-            if (progman != IntPtr.Zero)
-                defView = NativeMethods.FindWindowEx(progman, IntPtr.Zero, "SHELLDLL_DefView", null);
-            if (defView == IntPtr.Zero)
+            try
             {
-                IntPtr after = IntPtr.Zero;
-                while ((after = NativeMethods.FindWindowEx(IntPtr.Zero, after, "WorkerW", null)) != IntPtr.Zero)
+                var el = AutomationElement.FromPoint(new System.Windows.Point(screenPt.X, screenPt.Y));
+                if (el == null) return false;
+                // 进入本函数前 ShowMenuAt 已确认 root 是 Progman/WorkerW（桌面），
+                // 因此只要没点中任何"项"就算空白——FromPoint 可能返回桌面根元素而非 ListView，
+                // 不能强求命中 SysListView32 才认空白，否则快收在桌面永不弹。
+                var walker = TreeWalker.ControlViewWalker;
+                AutomationElement? cur = el;
+                for (int depth = 0; cur != null && depth < 10; depth++)
                 {
-                    var dv = NativeMethods.FindWindowEx(after, IntPtr.Zero, "SHELLDLL_DefView", null);
-                    if (dv != IntPtr.Zero) { defView = dv; break; }
+                    var ct = cur.Current.ControlType;
+                    if (ct.Equals(ControlType.ListItem) || ct.Equals(ControlType.DataItem)
+                        || ct.Equals(ControlType.TreeItem) || ct.Equals(ControlType.HeaderItem))
+                        return false;   // 点在图标/项上，让系统自己处理双击
+                    cur = walker.GetParent(cur);
                 }
+                return true;   // 桌面根区域内且未命中任何项 = 空白
             }
-            return defView == IntPtr.Zero
-                ? IntPtr.Zero
-                : NativeMethods.FindWindowEx(defView, IntPtr.Zero, "SysListView32", null);
+            catch { }
+            return false;
         }
 
         // ---------- 资源管理器空白 ----------

@@ -1,9 +1,11 @@
 using System;
 using System.Collections.Concurrent;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
 using System.Windows;
 using System.Windows.Interop;
 using System.Windows.Media;
@@ -19,6 +21,32 @@ namespace Fangcun
     internal static class IconService
     {
         private static readonly ConcurrentDictionary<string, ImageSource?> Cache = new();
+
+        // 内存缓存上限：key 含 mtime，文件每次变动都会新增一条，旧 ImageSource 永不释放。
+        // 按访问序号淘汰最旧的一半（约 256→128），避免长期运行无界增长。
+        private const int MaxCacheEntries = 256;
+        private static readonly ConcurrentDictionary<string, long> CacheHits = new();
+        private static long _cacheTick;
+
+        private static void TrimCacheIfNeeded()
+        {
+            if (Cache.Count <= MaxCacheEntries) return;
+            var oldest = CacheHits.OrderBy(x => x.Value)
+                .Take(Cache.Count / 2).Select(x => x.Key).ToArray();
+            foreach (var key in oldest)
+            {
+                Cache.TryRemove(key, out _);
+                CacheHits.TryRemove(key, out _);
+            }
+        }
+
+        private static ImageSource? CacheIcon(string key, ImageSource? value)
+        {
+            Cache[key] = value;
+            CacheHits[key] = Interlocked.Increment(ref _cacheTick);
+            TrimCacheIfNeeded();
+            return value;
+        }
 
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)]
         private struct SHFILEINFO
@@ -57,22 +85,26 @@ namespace Fangcun
             string stamp = "";
             try { if (File.Exists(path)) stamp = File.GetLastWriteTimeUtc(path).Ticks.ToString("x"); } catch { }
             string key = path + "|" + iconIndex + "|" + (small ? 1 : 0) + "|" + stamp;
-            if (Cache.TryGetValue(key, out var cached)) return cached;
+            if (Cache.TryGetValue(key, out var cached))
+            {
+                CacheHits[key] = Interlocked.Increment(ref _cacheTick);
+                return cached;
+            }
             try
             {
                 IntPtr h = GetHIcon(path, iconIndex, small);
-                if (h == IntPtr.Zero) return Cache[key] = null;
+                if (h == IntPtr.Zero) return CacheIcon(key, (ImageSource?)null);
                 try
                 {
                     var src = Imaging.CreateBitmapSourceFromHIcon(h, Int32Rect.Empty, BitmapSizeOptions.FromEmptyOptions());
                     src.Freeze();
-                    return Cache[key] = src;
+                    return CacheIcon(key, src);
                 }
                 finally { DestroyIcon(h); }
             }
             catch
             {
-                return Cache[key] = null;
+                return CacheIcon(key, (ImageSource?)null);
             }
         }
 

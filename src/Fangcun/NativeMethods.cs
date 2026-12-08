@@ -15,7 +15,8 @@ namespace Fangcun
         public const int LVM_GETITEMTEXTW = LVM_FIRST + 46;      // 0x102E
         public const int LVM_GETITEMPOSITION = LVM_FIRST + 16;   // 0x1010
         public const int LVM_SETITEMPOSITION = LVM_FIRST + 15;   // 0x100F
-        public const int LVM_HITTEST = LVM_FIRST + 18;           // 0x1012
+        // 【禁用】LVM_HITTEST 曾用于跨进程探测桌面 ListView，实测令 explorer 在 comctl32 崩溃。
+        // 桌面/资源管理器空白处判定一律走 UI Automation，禁止对 explorer 的 ListView 发任何带指针参数消息。
 
         public const uint LVIF_TEXT = 0x0001;
 
@@ -46,9 +47,7 @@ namespace Fangcun
         [DllImport("user32.dll", CharSet = CharSet.Auto)]
         public static extern IntPtr SendMessage(IntPtr hWnd, int Msg, IntPtr wParam, IntPtr lParam);
 
-        // LVM_HITTEST 的同步重载：桌面图标命中测试需要回填 LVHITTESTINFO
-        [DllImport("user32.dll", CharSet = CharSet.Auto)]
-        public static extern IntPtr SendMessage(IntPtr hWnd, int Msg, IntPtr wParam, ref LVHITTESTINFO lParam);
+        // 【已移除】LVM_HITTEST 的 LVHITTESTINFO 重载：跨进程传本地结构指针会让 explorer 崩溃。
 
         // 桌面 reparent / 边界命中测试
         public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
@@ -189,6 +188,9 @@ namespace Fangcun
         public const int WM_SIZING = 0x0214;
         public const int WM_ENTERSIZEMOVE = 0x0231;
         public const int WM_EXITSIZEMOVE = 0x0232;
+        // 显示缩放变化（HDMI 拔插 / 跨不同 DPI 显示器）。WPF 默认会为保持物理像素而改变 DIP 尺寸，
+        // 副屏 150% 拔插到主屏 100% 时实测 360x127 被改成 540x191（正好 ×1.5）。
+        public const int WM_DPICHANGED = 0x02E0;
         // 光标：WM_SETCURSOR 里对 HTCAPTION(标题栏)设 SizeAll 移动光标——因为 HTCAPTION 属非客户区，
         // 系统不会自动给 move 光标，WPF 的 Cursor 属性在那里也不生效（只在 HTCLIENT 生效）。
         public const int WM_SETCURSOR = 0x0020;
@@ -377,16 +379,7 @@ namespace Fangcun
             public int Y;
         }
 
-        // LVM_HITTEST 的输入/输出：iItem < 0 表示该点没有图标（桌面空白）
-        [StructLayout(LayoutKind.Sequential)]
-        public struct LVHITTESTINFO
-        {
-            public POINT pt;
-            public uint flags;
-            public int iItem;
-            public int iSubItem;
-            public int iGroup;
-        }
+        // LVHITTESTINFO 已移除（跨进程 LVM_HITTEST 是 explorer 崩溃根因，改用 UIA）。
 
         // 全局低级鼠标钩子回调签名
         public delegate IntPtr HookProc(int nCode, IntPtr wParam, IntPtr lParam);

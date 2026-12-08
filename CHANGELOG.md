@@ -4,6 +4,18 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [1.0.5] - 2026-12-08
+
+内存占用与副屏 DPI 尺寸修正，以及快收双击导致 explorer 崩溃的修复。
+
+### 修复
+
+-   **快收双击桌面导致 explorer 崩溃**：桌面空白判定原用 `SendMessage(LVM_HITTEST)` 跨进程向 explorer 的 `SysListView32` 传本地结构体指针，实测令 explorer 在 `comctl32.dll` 抛 `0xc0000005` 访问违例（桌面一黑重启、菜单弹不出）。改用 UI Automation 只读遍历判定空白，全程不再跨进程传指针；并移除相关 `LVHITTESTINFO` 结构与消息常量，防止复用
+-   **自适应壁纸采样内存过高**：`ApplyWallpaperTint` 原分别调用 `Compute`/`ComputeBar`/`ComputeInk`，三次各自 `new Bitmap(整张壁纸)`（4K 单张约 33MB），副屏场景 `SampleRegion` 还会 `Marshal.Copy` 出 `stride×高` 的巨型数组。改为缓存位图全进程共用一份、一次采样算齐背景/栏底/字色、逐像素 `Marshal.ReadByte` 读取，消除大数组分配
+-   **图标内存缓存无界增长**：缓存 key 含 mtime，文件每次变动都新增一条且旧 `ImageSource` 永不释放。现设 256 上限，超限按访问序号淘汰最旧一半
+-   **每个围栏各装一条全局鼠标钩子**：7 个围栏 = 7 条 `WH_MOUSE_LL` 串在钩子链上，每次点击穿透 7 次托管回调。改为 App 层单例钩子遍历所有围栏判定
+-   **HDMI 拔插后副屏围栏尺寸变化**：日志实测精确 ×1.5（360×127 → 540×191），根因是 WPF 在 `WM_DPICHANGED` 为保持物理像素而改写 DIP 尺寸。现拦截该消息后按配置恢复、位置夹取改用配置尺寸、尺寸守护解锁改 120ms 定时器（避免显示变更风暴中卡死），并记录 DPI 日志
+
 ## [1.0.4] - 2026-12-07
 
 快收菜单图标与交互的修正版。

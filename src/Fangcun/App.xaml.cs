@@ -5,6 +5,7 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows;
 using System.Windows.Forms;
@@ -29,6 +30,40 @@ namespace Fangcun
         public static void RegisterWindow(FenceWindow w) { lock (_windows) if (!_windows.Contains(w)) _windows.Add(w); }
         public static void UnregisterWindow(FenceWindow w) { lock (_windows) _windows.Remove(w); }
         private static FenceWindow[] SnapshotWindows() { lock (_windows) return _windows.ToArray(); }
+
+        // 全局低级鼠标钩子：全进程只装一个，遍历所有围栏判定"点击是否在围栏外"。
+        // 原实现每个 FenceWindow 各自装一个 WH_MOUSE_LL，7 个围栏 = 7 条钩子串在链上，
+        // 每次鼠标按下都要穿过 7 次托管回调，既费 CPU 又拖慢整个系统的输入响应。
+        private static NativeMethods.HookProc? _mouseProc;
+        private static IntPtr _mouseHook = IntPtr.Zero;
+
+        private static void InstallGlobalMouseHook()
+        {
+            if (_mouseHook != IntPtr.Zero) return;
+            _mouseProc = MouseHookProc;
+            _mouseHook = NativeMethods.SetWindowsHookEx(
+                NativeMethods.WH_MOUSE_LL, _mouseProc,
+                NativeMethods.GetModuleHandle(null), 0);
+        }
+
+        private static void UninstallGlobalMouseHook()
+        {
+            if (_mouseHook == IntPtr.Zero) return;
+            NativeMethods.UnhookWindowsHookEx(_mouseHook);
+            _mouseHook = IntPtr.Zero;
+            _mouseProc = null;
+        }
+
+        private static IntPtr MouseHookProc(int nCode, IntPtr wParam, IntPtr lParam)
+        {
+            if (nCode >= 0 && wParam.ToInt32() == NativeMethods.WM_LBUTTONDOWN && _mouseHook != IntPtr.Zero)
+            {
+                var hs = Marshal.PtrToStructure<NativeMethods.MSLLHOOKSTRUCT>(lParam);
+                foreach (var w in SnapshotWindows())
+                    w.ClearSelectionIfOutside(hs.pt.X, hs.pt.Y);
+            }
+            return NativeMethods.CallNextHookEx(_mouseHook, nCode, wParam, lParam);
+        }
 
         // 托盘"隐藏/显示所有围栏"：状态一律从窗口【实际可见性】派生，不另存布尔。
         // 之前用单一 _allHidden 标志，而左键任务栏(ToggleDrawerFencesVisibility)、新建围栏都会
@@ -116,6 +151,7 @@ namespace Fangcun
                 }
                 Save(); // 把 EnsureOnScreen 可能写入/修正的 ScreenId·RelX/RelY 立即落盘，避免依赖后续拖动才持久化
 
+                InstallGlobalMouseHook();
                 SetupTray();
                 SetupTaskbarDrawer();
                 FavoritesMenu.Initialize();
@@ -614,6 +650,7 @@ namespace Fangcun
             // 退出前把栖窗快照写盘（名字 + 布局 + 成员窗口身份），下次启动才能恢复
             try { Fangcun.Xichuang.Launcher.Shutdown(); } catch { }
             try { FavoritesMenu.Shutdown(); } catch { }
+            try { UninstallGlobalMouseHook(); } catch { }
             _tray?.Dispose();
             if (_ownsMutex) _mutex?.ReleaseMutex();
             _mutex?.Dispose();

@@ -71,6 +71,32 @@ namespace Fangcun
             catch { return p; }
         }
 
+        // 壁纸位图缓存：所有围栏共用一份，按「路径|mtime」失效。
+        // 原实现 Compute/ComputeBar/ComputeInk 各自 new Bitmap(整张壁纸)，
+        // 4K 壁纸单张约 33MB → 一次自适应重算瞬时分配约 100MB。这里命中时零分配。
+        private static System.Drawing.Bitmap? _cachedBmp;
+        private static string? _cachedBmpKey;
+        private static readonly object _bmpLock = new();
+
+        private static System.Drawing.Bitmap? GetCachedBitmap()
+        {
+            string? path = GetWallpaperPath();
+            if (path == null) return null;
+            string key;
+            try { key = path + "|" + File.GetLastWriteTimeUtc(path).Ticks; }
+            catch { key = path; }
+            lock (_bmpLock)
+            {
+                if (_cachedBmp != null && _cachedBmpKey == key) return _cachedBmp;
+                _cachedBmp?.Dispose();
+                _cachedBmp = null;
+                _cachedBmpKey = null;
+                try { _cachedBmp = new System.Drawing.Bitmap(path); _cachedBmpKey = key; }
+                catch { }
+                return _cachedBmp;
+            }
+        }
+
         // 计算半透明【玻璃】背景色（#AARRGGBB）；找不到壁纸返回 null（不覆盖用户颜色）。
         // fenceOnPrimary：围栏屏幕矩形（相对主屏原点 0,0，WPF Left/Top 即屏幕坐标）。
         public static string? Compute(System.Windows.Rect? fenceOnPrimary)
@@ -89,20 +115,35 @@ namespace Fangcun
         public static (string BodyInk, string BarInk)? ComputeInk(System.Windows.Rect? fenceOnPrimary)
         {
             var luma = SampleLuma(fenceOnPrimary);
-            if (luma == null) return null;
-            int v = GlassValue(luma.Value);
-            int vb = (int)(v * 0.82); // 栏底玻璃比背景更暗（与 ComputeBar 同源）
+            return luma.HasValue ? InkFromLuma(luma.Value) : null;
+        }
+
+        // 单次采样入口：ApplyWallpaperTint 用一次采样算齐背景/栏底/字色，避免三次加载壁纸。
+        public static double? SampleLumaOnce(System.Windows.Rect? fenceOnPrimary) => SampleLuma(fenceOnPrimary);
+
+        // 纯计算：由已采样亮度直接生成，不再读壁纸。
+        public static string GlassFromLuma(double lum, bool isBar)
+        {
+            int v = GlassValue(lum);
+            if (isBar) v = (int)(v * 0.82);
+            byte alpha = isBar ? BarAlpha : BodyAlpha;
+            return "#" + alpha.ToString("X2") + v.ToString("X2") + v.ToString("X2") + v.ToString("X2");
+        }
+
+        public static (string BodyInk, string BarInk) InkFromLuma(double lum)
+        {
+            int v = GlassValue(lum);
+            int vb = (int)(v * 0.82); // 栏底玻璃比背景更暗
             return (v < 128 ? "#FFFFFF" : "#000000", vb < 128 ? "#FFFFFF" : "#000000");
         }
 
-        // 区域平均感知亮度（归一化 0-1），供 ComputeInk 判定字色。复用 SampleRegion。
+        // 区域平均感知亮度（归一化 0-1），复用缓存位图与 SampleRegion。
         private static double? SampleLuma(System.Windows.Rect? fenceOnPrimary)
         {
             try
             {
-                var path = GetWallpaperPath();
-                if (path == null) return null;
-                using var bmp = new Bitmap(path);
+                var bmp = GetCachedBitmap();
+                if (bmp == null) return null;
                 var r = SampleRegion(bmp, fenceOnPrimary);
                 if (r.A == 0) return null;
                 return (0.299 * r.R + 0.587 * r.G + 0.114 * r.B) / 255.0;
@@ -115,16 +156,12 @@ namespace Fangcun
         {
             try
             {
-                var path = GetWallpaperPath();
-                if (path == null) return null;
-                using var bmp = new Bitmap(path);
+                var bmp = GetCachedBitmap();
+                if (bmp == null) return null;
                 var r = SampleRegion(bmp, fenceOnPrimary);
                 if (r.A == 0) return null;
                 double lum = (0.299 * r.R + 0.587 * r.G + 0.114 * r.B) / 255.0;
-                int v = GlassValue(lum);
-                if (isBar) v = (int)(v * 0.82);            // 栏底更暗一条
-                byte alpha = isBar ? BarAlpha : BodyAlpha;
-                return "#" + alpha.ToString("X2") + v.ToString("X2") + v.ToString("X2") + v.ToString("X2");
+                return GlassFromLuma(lum, isBar);
             }
             catch { return null; }
         }
@@ -159,29 +196,29 @@ namespace Fangcun
 
             int w = x1 - x0, h = y1 - y0;
             var rect = new System.Drawing.Rectangle(x0, y0, w, h);
-            byte[]? buf = null;
             BitmapData? data = null;
             try
             {
                 data = bmp.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
                 int stride = data.Stride;
-                buf = new byte[stride * h];
-                Marshal.Copy(data.Scan0, buf, 0, buf.Length);
-
+                IntPtr scan0 = data.Scan0;
+                // 直接按步距从 Scan0 读像素，不再 Marshal.Copy 整块位图到 byte[]。
+                // 旧做法在副屏（围栏不与主屏交叠→整图采样）会分配 stride×高 的巨型数组（4K 约 25MB），
+                // 单次自适应重算三次 → 约 75MB 纯垃圾。这里零大数组分配。
                 long sr = 0, sg = 0, sb = 0, n = 0;
                 int total = w * h;
                 int step = Math.Max(1, total / 20000); // 抽样，至多 ~2 万像素
                 int idx = 0;
                 for (int y = 0; y < h; y++)
                 {
-                    int row = y * stride;
+                    IntPtr row = IntPtr.Add(scan0, y * stride);
                     for (int x = 0; x < w; x++, idx++)
                     {
                         if (idx % step != 0) continue;
-                        int p = row + x * 3;
-                        sb += buf[p];      // B
-                        sg += buf[p + 1];  // G
-                        sr += buf[p + 2];  // R
+                        IntPtr p = IntPtr.Add(row, x * 3);
+                        sb += Marshal.ReadByte(p, 0);      // B
+                        sg += Marshal.ReadByte(p, 1);      // G
+                        sr += Marshal.ReadByte(p, 2);      // R
                         n++;
                     }
                 }
