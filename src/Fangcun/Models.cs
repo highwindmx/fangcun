@@ -238,19 +238,77 @@ namespace Fangcun
         public ObservableCollection<FenceItem> Items { get => _items; set { _items = value; OnPropertyChanged(); } }
     }
 
-    // 双击空白处弹出的收藏夹条目：只记真实文件夹路径与显示名
-    public class FavoriteFolder
+    // 双击空白处弹出的收藏夹条目：真实文件夹路径、显示名，以及可选的自定义图标
+    public class FavoriteFolder : ViewModelBase
     {
-        public string Path { get; set; } = "";
-        public string? Name { get; set; }
+        private string _path = "";
+        public string Path
+        {
+            get => _path;
+            set
+            {
+                if (_path == value) return;
+                _path = value;
+                OnPropertyChanged();
+                OnPropertyChanged(nameof(IconSource));
+            }
+        }
+
+        private string? _name;
+        public string? Name
+        {
+            get => _name;
+            set { if (_name == value) return; _name = value; OnPropertyChanged(); }
+        }
+
+        // 自定义图标来源（.ico/.exe/.dll）与资源索引；为空时使用文件夹默认图标。
+        private string? _iconPath;
+        public string? IconPath
+        {
+            get => _iconPath;
+            set
+            {
+                if (_iconPath == value) return;
+                _iconPath = value;
+                OnPropertyChanged();
+                OnPropertyChanged(nameof(IconSource));
+            }
+        }
+
+        private int _iconIndex = -1;
+        public int IconIndex
+        {
+            get => _iconIndex;
+            set
+            {
+                if (_iconIndex == value) return;
+                _iconIndex = value;
+                OnPropertyChanged();
+                OnPropertyChanged(nameof(IconSource));
+            }
+        }
+
+        // 设置窗直接绑定这个计算属性；IconPath/IconIndex/Path 变化时会重新取图
+        [JsonIgnore]
+        public ImageSource? IconSource
+        {
+            get
+            {
+                ImageSource? img = null;
+                if (!string.IsNullOrEmpty(_iconPath))
+                    img = IconService.GetIcon(_iconPath!, Math.Max(0, _iconIndex), small: false);
+                return img ?? IconService.GetIcon(_path, -1, small: false);
+            }
+        }
     }
 
     public class AppConfig
     {
         public ObservableCollection<Fence> Fences { get; set; } = new();
 
-        // 收藏夹（桌面/资源管理器空白处双击弹出）
-        public List<FavoriteFolder> FavoriteFolders { get; set; } = new();
+        // 收藏夹（桌面/资源管理器空白处双击弹出）。用 ObservableCollection：
+        // 快收设置窗直接绑定同一份集合，拖拽/排序/增删即时生效，也不会覆盖其它入口（如“添加当前文件夹”）新增的项。
+        public ObservableCollection<FavoriteFolder> FavoriteFolders { get; set; } = new();
 
         // 是否启用“双击空白处显示收藏夹”。旧配置无此字段时默认开启。
         public bool FavoritesDoubleClickEnabled { get; set; } = true;

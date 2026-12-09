@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Automation;
 using System.Windows.Threading;
 using Drawing = System.Drawing;
@@ -16,8 +18,10 @@ namespace Fangcun
     /// 在鼠标位置弹出收藏夹菜单；资源管理器里还可把当前文件夹加入收藏。
     ///
     /// 为什么用全局低级鼠标钩子：桌面和资源管理器都不提供“空白处双击”的托管事件；
-    /// WH_MOUSE_LL 能拿到两次左键按下，再配合 LVM_HITTEST / UI Automation 判断是否落在空白处。
-    /// 钩子里只做轻量判定，菜单一律异步弹出，绝不能在钩子回调里跑消息循环。
+    /// WH_MOUSE_LL 能拿到两次左键按下，再配合 UI Automation 判断是否落在空白处。
+    /// 钩子里只做轻量判定：第二次按下瞬间把 UIA 判定丢到后台线程，抬起后再异步弹菜单，
+    /// 绝不在钩子回调里跑消息循环或跨进程 COM。
+    /// 收藏项管理（增删/排序/改名/图标）统一由托盘「快收设置…」维护，菜单只负责打开文件夹。
     /// </summary>
     internal static class FavoritesMenu
     {
@@ -33,7 +37,14 @@ namespace Fangcun
 
         private static WinForms.ContextMenuStrip? _menu;
         private static readonly List<WinForms.ToolStripDropDown> _openMenus = new();
-        private static Drawing.Image? _trashIcon;
+
+        // 第二次左键按下时立刻在后台做空白判定（UIA/Shell 调用很重），
+        // 避免像原实现那样等双击动作已经生效（文件夹已打开）后才去判定，造成误弹。
+        private static Task<MenuTarget?>? _checkTask;
+        private static int _checkSeq;
+
+        // 菜单图标缓存：按来源路径+索引缓存 16px 位图，菜单反复弹出不必重复抽取图标
+        private static readonly Dictionary<string, Drawing.Bitmap?> _iconCache = new();
 
         public static void Initialize() => SetEnabled(App.Config.FavoritesDoubleClickEnabled);
 
@@ -75,6 +86,8 @@ namespace Fangcun
         {
             _lastDownTick = 0;
             _doubleCandidate = false;
+            _checkTask = null;
+            Interlocked.Increment(ref _checkSeq);
         }
 
         private static bool AnyModifierDown()
@@ -96,42 +109,11 @@ namespace Fangcun
                     // ContextMenuStrip 自带的“点外部关闭”在这种混合环境里不生效。
                     if (_menu != null)
                     {
-                        if (!IsPointInOpenMenu(hs.pt)) ScheduleCloseMenu();
-                        ResetDoubleClick();
+                        HandleClickWhileMenuOpen(msg, hs.pt);
                     }
                     else if (msg == NativeMethods.WM_LBUTTONDOWN)
                     {
-                        if (AnyModifierDown())
-                        {
-                            ResetDoubleClick();
-                        }
-                        else
-                        {
-                            ulong now = NativeMethods.GetTickCount64();
-                            int cx = Math.Max(2, NativeMethods.GetSystemMetrics(NativeMethods.SM_CXDOUBLECLK));
-                            int cy = Math.Max(2, NativeMethods.GetSystemMetrics(NativeMethods.SM_CYDOUBLECLK));
-                            bool inTime = _lastDownTick != 0 && now - _lastDownTick <= NativeMethods.GetDoubleClickTime();
-                            bool inRect = Math.Abs(hs.pt.X - _lastDownPoint.X) <= cx
-                                       && Math.Abs(hs.pt.Y - _lastDownPoint.Y) <= cy;
-
-                            if (_doubleCandidate)          // 第三次按下：重新开始，避免三击误触
-                            {
-                                ResetDoubleClick();
-                                _lastDownTick = now;
-                                _lastDownPoint = hs.pt;
-                            }
-                            else if (inTime && inRect)
-                            {
-                                _doubleCandidate = true;   // 等第二次抬起再弹，避免菜单吃到这次抬起
-                                _doublePoint = hs.pt;
-                                _lastDownTick = 0;
-                            }
-                            else
-                            {
-                                _lastDownTick = now;
-                                _lastDownPoint = hs.pt;
-                            }
-                        }
+                        HandleLeftDown(hs.pt);
                     }
                     else
                     {
@@ -140,22 +122,155 @@ namespace Fangcun
                 }
                 else if (msg == NativeMethods.WM_LBUTTONUP && _menu == null && _doubleCandidate)
                 {
+                    // 第二次抬起：不再重新做命中判定（那时文件夹可能已经被打开），
+                    // 直接使用第二次按下时那个后台判定结果；未完成则在很短时间内等它。
                     var pt = _doublePoint;
-                    ResetDoubleClick();
-                    ScheduleShow(pt);
+                    var task = _checkTask;
+                    int seq = Volatile.Read(ref _checkSeq);
+                    _doubleCandidate = false;
+                    _lastDownTick = 0;
+                    _checkTask = null;
+                    if (task != null) _ = ShowWhenReadyAsync(task, pt, seq);
                 }
             }
             return NativeMethods.CallNextHookEx(_hook, nCode, wParam, lParam);
         }
 
-        private static void ScheduleShow(NativeMethods.POINT pt)
+        // 第一次/第二次左键按下：维护双击状态。
+        // 关键改动：识别到第二次按下的瞬间就开始后台空白判定——此时系统还没处理“双击打开文件夹”，
+        // 判定看到的是用户真正点中的东西，而不是已经切换到新目录后的界面。
+        private static void HandleLeftDown(NativeMethods.POINT pt)
+        {
+            if (AnyModifierDown())
+            {
+                ResetDoubleClick();
+                return;
+            }
+
+            ulong now = NativeMethods.GetTickCount64();
+            int cx = Math.Max(2, NativeMethods.GetSystemMetrics(NativeMethods.SM_CXDOUBLECLK));
+            int cy = Math.Max(2, NativeMethods.GetSystemMetrics(NativeMethods.SM_CYDOUBLECLK));
+            bool inTime = _lastDownTick != 0 && now - _lastDownTick <= NativeMethods.GetDoubleClickTime();
+            bool inRect = Math.Abs(pt.X - _lastDownPoint.X) <= cx
+                       && Math.Abs(pt.Y - _lastDownPoint.Y) <= cy;
+
+            if (_doubleCandidate)          // 第三次按下：重新开始，避免三击误触
+            {
+                ResetDoubleClick();
+                _lastDownTick = now;
+                _lastDownPoint = pt;
+                return;
+            }
+
+            if (inTime && inRect)
+            {
+                _doubleCandidate = true;   // 等第二次抬起再弹，避免菜单吃到这次抬起
+                _doublePoint = pt;
+                _lastDownTick = 0;
+
+                // 先在钩子里做最便宜的窗口类预筛：绝大多数双击（编辑器、浏览器、对话框）直接排除，
+                // 不再为它们启动 UIA/Shell 后台任务。
+                var probe = ProbeUnderlying(pt);
+                Interlocked.Increment(ref _checkSeq);
+                _checkTask = probe == null
+                    ? null
+                    : Task.Run(() => EvaluateMenuTarget(pt, probe));
+                return;
+            }
+
+            _lastDownTick = now;
+            _lastDownPoint = pt;
+        }
+
+        // 菜单打开期间的点击：
+        // 1) 点在菜单上 → 交给菜单自己处理，并清掉双击候选；
+        // 2) 点在菜单外 → 关闭菜单，并把这一击当作“下一次双击的第一击”。
+        // 原实现这里直接 ResetDoubleClick()，导致关闭菜单的那一下吃掉了用户下一次双击的第一击，
+        // 必须再等过系统双击间隔后重新点两下才有反应——这就是“唤起后再双击有时失效”的主因。
+        private static void HandleClickWhileMenuOpen(int msg, NativeMethods.POINT pt)
+        {
+            var menu = _menu;
+            if (IsPointInOpenMenu(pt))
+            {
+                ResetDoubleClick();
+                return;
+            }
+
+            // 立即脱离“菜单打开”状态：关闭是异步的，若继续保留 _menu，
+            // 100~200ms 内的第二击仍会被这里当成“菜单打开期间的点击”吞掉。
+            _menu = null;
+            _openMenus.Clear();
+            ScheduleCloseMenu(menu);
+            RestoreFenceZOrderSoon();
+
+            if (msg == NativeMethods.WM_LBUTTONDOWN)
+            {
+                _checkTask = null;
+                Interlocked.Increment(ref _checkSeq);
+                _doubleCandidate = false;
+                _lastDownTick = NativeMethods.GetTickCount64();
+                _lastDownPoint = pt;
+            }
+            else
+            {
+                ResetDoubleClick();
+            }
+        }
+
+        // 后台判定完成后再弹菜单。菜单只能由 UI 线程创建/显示，所以这里 await 后回到 Dispatcher。
+        // 最多再等 500ms：UIA 遇到资源管理器卡顿时宁可这次不弹，也不要过几秒突然弹出。
+        private static async Task ShowWhenReadyAsync(Task<MenuTarget?> task, NativeMethods.POINT pt, int seq)
+        {
+            try
+            {
+                var completed = await Task.WhenAny(task, Task.Delay(500)).ConfigureAwait(false);
+                if (completed != task) return;
+                var target = await task.ConfigureAwait(false);
+                if (target == null) return;
+                if (seq != Volatile.Read(ref _checkSeq)) return;
+                if (!_enabled || App.IsShuttingDown) return;
+
+                var app = System.Windows.Application.Current;
+                if (app == null) return;
+                _ = app.Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    try
+                    {
+                        if (!_enabled || App.IsShuttingDown) return;
+                        if (seq != Volatile.Read(ref _checkSeq)) return;
+
+                        // 兜底：从“第二次按下”到“真正弹菜单”之间，用户的双击可能已经打开了
+                        // 文件夹/程序，鼠标下换成了别的窗口（或同一个资源管理器窗口切换了目录）。
+                        // 这类情况不该再弹快收，否则就会“双击打开文件夹也触发”。
+                        if (RootUnderPoint(pt) != target.Root) return;
+                        if (!string.Equals(WindowTitle(target.Root), target.Title, StringComparison.Ordinal))
+                            return;
+
+                        ShowMenu(pt, target.ExplorerFolder);
+                        // 桌面双击会把桌面激活，挂在桌面下的围栏可能被系统提到普通窗口之上；
+                        // 快收弹完立即把「置底」围栏重新沉回去（置顶/窗口模式保持用户选择）。
+                        App.RestoreBottomFenceZOrder();
+                        RestoreFenceZOrderSoon();
+                    }
+                    catch (Exception ex)
+                    {
+                        App.Log($"收藏夹菜单异常：{ex}");
+                    }
+                }), DispatcherPriority.Input);
+            }
+            catch (Exception ex)
+            {
+                App.Log($"收藏夹空白判定异常：{ex.Message}");
+            }
+        }
+
+        private static void RestoreFenceZOrderSoon()
         {
             var app = System.Windows.Application.Current;
             if (app == null || App.IsShuttingDown) return;
             app.Dispatcher.BeginInvoke(new Action(() =>
             {
-                try { ShowMenuAt(pt); }
-                catch (Exception ex) { App.Log($"收藏夹菜单异常：{ex}"); }
+                if (!App.IsShuttingDown) App.RestoreBottomFenceZOrder();
             }), DispatcherPriority.Background);
         }
 
@@ -177,40 +292,98 @@ namespace Fangcun
             return false;
         }
 
-        private static void ScheduleCloseMenu()
+        private static void ScheduleCloseMenu(WinForms.ContextMenuStrip? menu)
         {
+            if (menu == null) return;
             var app = System.Windows.Application.Current;
-            if (app == null) { CloseMenu(); return; }
-            app.Dispatcher.BeginInvoke(new Action(CloseMenu), DispatcherPriority.Background);
+            if (app == null) { TryClose(menu); return; }
+            // Input 优先级：尽快关，避免关闭动作排在其它后台工作之后，导致用户感觉“过一会儿才恢复”
+            app.Dispatcher.BeginInvoke(new Action(() => TryClose(menu)), DispatcherPriority.Input);
         }
 
-        private static void ShowMenuAt(NativeMethods.POINT pt)
+        private static void TryClose(WinForms.ContextMenuStrip menu)
         {
-            if (!_enabled || App.IsShuttingDown) return;
-            if (App.IsPointOverVisibleFence(pt.X, pt.Y)) return;   // 点在围栏上不算桌面空白
+            try { if (!menu.IsDisposed) menu.Close(); } catch { }
+        }
 
+        // 钩子内的轻量预筛：只在桌面/资源管理器窗口上才值得做 UIA 判定。
+        // root/class 在第二次按下时捕获，后台任务不再重新取点，避免文件夹已打开后点到新界面。
+        private static RootProbe? ProbeUnderlying(NativeMethods.POINT pt)
+        {
+            try
+            {
+                IntPtr under = NativeMethods.WindowFromPoint(pt);
+                if (under == IntPtr.Zero) return null;
+                IntPtr root = NativeMethods.GetAncestor(under, NativeMethods.GA_ROOT);
+                if (root == IntPtr.Zero) root = under;
+                string cls = ClassName(root);
+                if (cls != "Progman" && cls != "WorkerW"
+                    && cls != "CabinetWClass" && cls != "ExploreWClass")
+                    return null;
+                return new RootProbe
+                {
+                    Root = root,
+                    Class = cls,
+                    Title = WindowTitle(root)   // 用于确认弹菜单前窗口没有因“打开文件夹”而切换
+                };
+            }
+            catch { return null; }
+        }
+
+        private sealed class RootProbe
+        {
+            public IntPtr Root { get; set; }
+            public string Class { get; set; } = "";
+            public string Title { get; set; } = "";
+        }
+
+        private sealed class MenuTarget
+        {
+            public IntPtr Root { get; set; }
+            public string Title { get; set; } = "";
+            public string? ExplorerFolder { get; set; }
+        }
+
+        private static IntPtr RootUnderPoint(NativeMethods.POINT pt)
+        {
             IntPtr under = NativeMethods.WindowFromPoint(pt);
-            if (under == IntPtr.Zero) return;
+            if (under == IntPtr.Zero) return IntPtr.Zero;
             IntPtr root = NativeMethods.GetAncestor(under, NativeMethods.GA_ROOT);
-            if (root == IntPtr.Zero) root = under;
-            string cls = ClassName(root);
+            return root == IntPtr.Zero ? under : root;
+        }
 
-            string? explorerFolder = null;
-            if (cls == "Progman" || cls == "WorkerW")
+        // 在后台线程判定：鼠标点是否是桌面/资源管理器的“空白处”。
+        // 返回 null 表示不该弹；返回目标表示可以弹，并带上资源管理器当前目录（用于“添加当前文件夹”）。
+        private static MenuTarget? EvaluateMenuTarget(NativeMethods.POINT pt, RootProbe probe)
+        {
+            try
             {
-                if (!IsDesktopBlank(pt)) return;
-            }
-            else if (cls == "CabinetWClass" || cls == "ExploreWClass")
-            {
-                if (!IsExplorerBlank(pt)) return;
-                explorerFolder = GetExplorerFolder(root);
-            }
-            else
-            {
-                return;
-            }
+                if (!_enabled || App.IsShuttingDown) return null;
+                if (App.IsPointOverVisibleFence(pt.X, pt.Y)) return null;   // 点在围栏上不算桌面空白
 
-            ShowMenu(pt, explorerFolder);
+                if (probe.Class == "Progman" || probe.Class == "WorkerW")
+                {
+                    return IsDesktopBlank(pt)
+                        ? new MenuTarget { Root = probe.Root, Title = probe.Title }
+                        : null;
+                }
+
+                if (probe.Class == "CabinetWClass" || probe.Class == "ExploreWClass")
+                {
+                    if (!IsExplorerBlank(pt)) return null;
+                    return new MenuTarget
+                    {
+                        Root = probe.Root,
+                        Title = probe.Title,
+                        ExplorerFolder = GetExplorerFolder(probe.Root)
+                    };
+                }
+            }
+            catch (Exception ex)
+            {
+                App.Log($"收藏夹空白判定异常：{ex.Message}");
+            }
+            return null;
         }
 
         private static string ClassName(IntPtr hwnd)
@@ -236,7 +409,7 @@ namespace Fangcun
             {
                 var el = AutomationElement.FromPoint(new System.Windows.Point(screenPt.X, screenPt.Y));
                 if (el == null) return false;
-                // 进入本函数前 ShowMenuAt 已确认 root 是 Progman/WorkerW（桌面），
+                // 进入本函数前 EvaluateMenuTarget 已确认 root 是 Progman/WorkerW（桌面），
                 // 因此只要没点中任何"项"就算空白——FromPoint 可能返回桌面根元素而非 ListView，
                 // 不能强求命中 SysListView32 才认空白，否则快收在桌面永不弹。
                 var walker = TreeWalker.ControlViewWalker;
@@ -257,31 +430,49 @@ namespace Fangcun
 
         // ---------- 资源管理器空白 ----------
         // Win10/11 的文件区是 DirectUIHWND，没有 LVM_HITTEST 可用。
-        // 用 UI Automation 从鼠标点向上找：命中列表项/树/表头/滚动条 → 不是空白；
-        // 命中 List/DataGrid → 是文件区空白。任何不确定情况一律不弹，避免在条目上误触。
+        // 用 UI Automation 从鼠标点向上找：
+        //   - 命中列表项/树/表头/滚动条/输入控件等 → 不是空白；
+        //   - 只要祖先链进入文件列表（List/DataGrid/DirectUIHWND/UIItemsView）且没有命中项 → 是空白。
+        // 原实现只认 List/DataGrid，并且遇到 Group 就提前判成“非空白”，
+        // 导致列表右侧/分组视图里的真正空白处反而弹不出来。Group 现在不再拦截。
         private static bool IsExplorerBlank(NativeMethods.POINT pt)
         {
             try
             {
                 var el = AutomationElement.FromPoint(new System.Windows.Point(pt.X, pt.Y));
                 var walker = TreeWalker.ControlViewWalker;
-                for (int depth = 0; el != null && depth < 12; depth++)
+                bool inFileView = false;
+                for (int depth = 0; el != null && depth < 16; depth++)
                 {
                     var ct = el.Current.ControlType;
                     if (ct.Equals(ControlType.ListItem) || ct.Equals(ControlType.DataItem)
                         || ct.Equals(ControlType.TreeItem) || ct.Equals(ControlType.Tree)
-                        || ct.Equals(ControlType.Group)
                         || ct.Equals(ControlType.Header) || ct.Equals(ControlType.HeaderItem)
                         || ct.Equals(ControlType.ScrollBar) || ct.Equals(ControlType.Thumb)
                         || ct.Equals(ControlType.Edit) || ct.Equals(ControlType.Button)
                         || ct.Equals(ControlType.ToolBar) || ct.Equals(ControlType.MenuBar)
                         || ct.Equals(ControlType.StatusBar))
                         return false;
-                    if (ct.Equals(ControlType.List) || ct.Equals(ControlType.DataGrid)) return true;
+
+                    if (ct.Equals(ControlType.List) || ct.Equals(ControlType.DataGrid)
+                        || ct.Equals(ControlType.Table))
+                        inFileView = true;
+
+                    try
+                    {
+                        string cls = el.Current.ClassName ?? "";
+                        if (cls.Contains("DirectUIHWND", StringComparison.OrdinalIgnoreCase)
+                            || cls.Contains("DUIViewWnd", StringComparison.OrdinalIgnoreCase)
+                            || cls.Contains("UIItemsView", StringComparison.OrdinalIgnoreCase))
+                            inFileView = true;
+                    }
+                    catch { }
+
                     var parent = walker.GetParent(el);
                     if (parent == null || parent == el) break;
                     el = parent;
                 }
+                return inFileView;   // 在文件区里且全程没命中任何条目/控件 = 空白
             }
             catch { }
             return false;
@@ -478,21 +669,25 @@ namespace Fangcun
         }
 
         // ---------- 菜单 ----------
+        // 快收菜单只负责“打开收藏的文件夹”；添加/删除/排序/改名/换图标统一到托盘「快收设置…」里，
+        // 因此这里不再画内联回收站，改为显示每个收藏项自己的图标（自定义图标或文件夹默认图标）。
         private static void ShowMenu(NativeMethods.POINT pt, string? explorerFolder)
         {
             CloseMenu();
             var menu = new WinForms.ContextMenuStrip
             {
-                ShowImageMargin = false,
+                ShowImageMargin = true,
                 ShowCheckMargin = false,
                 ShowItemToolTips = true,
                 AutoClose = true,
+                ImageScalingSize = new Drawing.Size(16, 16),
                 RenderMode = WinForms.ToolStripRenderMode.System
             };
             menu.Closed += (_, _) =>
             {
                 _openMenus.Remove(menu);
                 if (ReferenceEquals(_menu, menu)) _menu = null;
+                RestoreFenceZOrderSoon();
             };
 
             var favorites = App.Config.FavoriteFolders
@@ -501,7 +696,10 @@ namespace Fangcun
 
             if (favorites.Count == 0)
             {
-                menu.Items.Add(new WinForms.ToolStripMenuItem("暂无收藏") { Enabled = false });
+                menu.Items.Add(new WinForms.ToolStripMenuItem("暂无收藏（托盘「快收设置…」中添加）")
+                {
+                    Enabled = false
+                });
             }
             else
             {
@@ -510,33 +708,21 @@ namespace Fangcun
                     string path = fav.Path;
                     bool exists = Directory.Exists(path);
                     string name = string.IsNullOrWhiteSpace(fav.Name) ? FriendlyName(path) : fav.Name!;
-                    var trash = GetTrashIcon();
-                    var item = new FavoriteMenuItem(exists ? name : name + "（不存在）", trash)
+                    var item = new WinForms.ToolStripMenuItem(exists ? name : name + "（不存在）")
                     {
+                        Image = GetFavoriteMenuImage(fav),
                         ToolTipText = path
                     };
                     item.Click += (_, _) =>
                     {
-                        // 不依赖 ToolStripItem 的 MouseUp：直接按点击位置判断是否落在行尾回收站上
-                        if (trash != null && item.HitTestTrash(menu.PointToClient(WinForms.Cursor.Position)))
-                        {
-                            RemoveFavorite(path);
-                            return;
-                        }
                         if (Directory.Exists(path)) OpenFolder(path);
                         else App.Notify($"文件夹不存在：{path}");
                     };
-                    if (trash == null)
-                    {
-                        // 极端情况下拿不到系统图标：退回文字子菜单，保证仍能移除
-                        var remove = new WinForms.ToolStripMenuItem("移出收藏");
-                        remove.Click += (_, _) => RemoveFavorite(path);
-                        item.DropDownItems.Add(remove);
-                    }
                     menu.Items.Add(item);
                 }
             }
 
+            // 资源管理器里打开时，保留“把当前文件夹加入收藏”的快捷入口（设置窗里只能浏览选择）
             if (!string.IsNullOrEmpty(explorerFolder))
             {
                 menu.Items.Add(new WinForms.ToolStripSeparator());
@@ -554,72 +740,25 @@ namespace Fangcun
             _openMenus.Add(menu);
             _menu = menu;
             menu.Show(new Drawing.Point(pt.X, pt.Y));
+            App.RestoreBottomFenceZOrder();
         }
 
-        // 每个收藏项一行：左边文件夹名，右边一个垃圾篓图标；点名称打开，点垃圾篓移出收藏。
-        // 不用子菜单，避免多出一列图标边距/箭头把行撑宽。
-        private sealed class FavoriteMenuItem : WinForms.ToolStripMenuItem
+        // 快收菜单图标：优先自定义图标，其次文件夹默认图标；按来源缓存为 16px 位图
+        private static Drawing.Bitmap? GetFavoriteMenuImage(FavoriteFolder fav)
         {
-            private const int TrashWidth = 22;
-            private const int TrashSize = 16;
-            private readonly Drawing.Image? _trash;
-
-            public FavoriteMenuItem(string text, Drawing.Image? trash) : base(text)
+            string key = fav.Path + "|" + (fav.IconPath ?? "") + "|" + fav.IconIndex;
+            lock (_iconCache)
             {
-                _trash = trash;
+                if (_iconCache.TryGetValue(key, out var cached)) return cached;
             }
 
-            public bool HitTestTrash(Drawing.Point menuClientPoint)
-            {
-                var b = Bounds;
-                return menuClientPoint.X >= b.Right - TrashWidth && menuClientPoint.X <= b.Right
-                    && menuClientPoint.Y >= b.Top && menuClientPoint.Y <= b.Bottom;
-            }
+            Drawing.Bitmap? bmp = null;
+            if (!string.IsNullOrEmpty(fav.IconPath))
+                bmp = IconService.GetBitmap(fav.IconPath!, Math.Max(0, fav.IconIndex), small: true);
+            bmp ??= IconService.GetBitmap(fav.Path, -1, small: true);
 
-            private Drawing.Rectangle TrashRect()
-                => new Drawing.Rectangle(
-                    Width - TrashWidth + (TrashWidth - TrashSize) / 2,
-                    (Height - TrashSize) / 2,
-                    TrashSize, TrashSize);
-
-            protected override void OnPaint(WinForms.PaintEventArgs e)
-            {
-                base.OnPaint(e);
-                if (_trash == null) return;
-                // 没有 Padding：菜单项宽度就是菜单宽度，图标画在右边缘内侧。
-                // 先用背景色盖住右侧 22px 内可能延伸过来的文字，再画回收站图标。
-                using (var brush = new Drawing.SolidBrush(Selected ? Drawing.SystemColors.Highlight : Drawing.SystemColors.Menu))
-                    e.Graphics.FillRectangle(brush, Width - TrashWidth, 0, TrashWidth, Height);
-                e.Graphics.DrawImage(_trash, TrashRect());
-            }
-        }
-
-        // 系统回收站小图标：给“移出收藏”当图标用，避免再引入图标资源文件
-        private static Drawing.Image? GetTrashIcon()
-        {
-            if (_trashIcon != null) return _trashIcon;
-            try
-            {
-                var info = new NativeMethods.SHSTOCKICONINFO
-                {
-                    cbSize = (uint)Marshal.SizeOf<NativeMethods.SHSTOCKICONINFO>(),
-                    szPath = ""
-                };
-                int hr = NativeMethods.SHGetStockIconInfo(NativeMethods.SIID_RECYCLER,
-                    NativeMethods.SHGSI_ICON | NativeMethods.SHGSI_SMALLICON, ref info);
-                if (hr != 0 || info.hIcon == IntPtr.Zero) return null;
-                try
-                {
-                    using var icon = Drawing.Icon.FromHandle(info.hIcon);
-                    _trashIcon = icon.ToBitmap();
-                    return _trashIcon;
-                }
-                finally
-                {
-                    NativeMethods.DestroyIcon(info.hIcon);
-                }
-            }
-            catch { return null; }
+            lock (_iconCache) _iconCache[key] = bmp;
+            return bmp;
         }
 
         private static void AddFavorite(string path)
@@ -634,20 +773,7 @@ namespace Fangcun
             CloseMenu();
         }
 
-        private static void RemoveFavorite(string path)
-        {
-            int removed = App.Config.FavoriteFolders.RemoveAll(f =>
-                string.Equals(f.Path, path, StringComparison.OrdinalIgnoreCase));
-            if (removed > 0)
-            {
-                App.Save();
-                App.Log($"收藏夹移除：{path}");
-                App.Notify($"已移出收藏：{FriendlyName(path)}");
-            }
-            CloseMenu();
-        }
-
-        private static string FriendlyName(string path)
+        internal static string FriendlyName(string path)
         {
             try
             {
@@ -672,6 +798,8 @@ namespace Fangcun
 
         private static void CloseMenu()
         {
+            _checkTask = null;
+            Interlocked.Increment(ref _checkSeq);
             var menus = _openMenus.ToArray();
             _openMenus.Clear();
             _menu = null;
@@ -679,6 +807,7 @@ namespace Fangcun
             {
                 try { dd.Close(); } catch { }
             }
+            if (menus.Length > 0) RestoreFenceZOrderSoon();
         }
     }
 }

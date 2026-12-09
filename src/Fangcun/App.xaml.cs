@@ -219,20 +219,15 @@ namespace Fangcun
                 // 抽屉开关紧跟在"隐藏所有围栏"下方（两者都是桌面可见性相关）
                 menu.Items.Add(drawerIcon);
 
-                // 类 Listary：桌面/资源管理器空白处双击弹出“快收”。默认开启，可随时从托盘关掉。
-                var favDbl = new ToolStripMenuItem("快收")
+                // 类 Listary：桌面/资源管理器空白处双击弹出“快收”。
+                // 托盘这里是「快收设置…」入口：开关、添加/删除、排序、改名、图标统一在设置窗里维护，
+                // 快收菜单本身只负责打开收藏的文件夹。
+                var favSettings = new ToolStripMenuItem("快收设置…")
                 {
-                    CheckOnClick = true,
-                    Checked = Config.FavoritesDoubleClickEnabled,
-                    ToolTipText = "快收：在桌面或资源管理器空白处双击，弹出收藏夹菜单"
+                    ToolTipText = "启用/关闭快收，并管理收藏文件夹：添加、删除、手动排序、自定义名称与图标"
                 };
-                favDbl.CheckedChanged += (_, _) =>
-                {
-                    Config.FavoritesDoubleClickEnabled = favDbl.Checked;
-                    Save();
-                    FavoritesMenu.SetEnabled(favDbl.Checked);
-                };
-                menu.Items.Add(favDbl);
+                favSettings.Click += (_, _) => FavoritesSettingsWindow.ShowSingle();
+                menu.Items.Add(favSettings);
 
                 menu.Items.Add(new ToolStripSeparator());
                 var xcGather = new ToolStripMenuItem("栖窗（集）");
@@ -675,6 +670,21 @@ namespace Fangcun
                 catch { }
             }
             return false;
+        }
+
+        // 快收在桌面空白处唤起时，桌面被激活，挂在桌面下的「置底」围栏可能被系统顺势提到普通窗口之上。
+        // 快收弹完/关闭后把置底围栏重新沉回桌面层；置顶/窗口模式保持用户选择的层级。
+        internal static void RestoreBottomFenceZOrder()
+        {
+            foreach (var w in SnapshotWindows())
+            {
+                try
+                {
+                    if (w.IsDesktopVisible && w.Fence.LayerMode == LayerMode.Bottom)
+                        w.SendToBack();
+                }
+                catch { }
+            }
         }
 
         internal static void Notify(string text)

@@ -151,6 +151,30 @@ namespace Fangcun
             return (hr != IntPtr.Zero && fi.hIcon != IntPtr.Zero) ? fi.hIcon : IntPtr.Zero;
         }
 
+        /// <summary>
+        /// 取 WinForms 菜单可用的位图（与 GetIcon 同一套取图规则）。
+        /// 调用方负责不再使用后释放；快收菜单会在进程内缓存这些小位图，避免每次弹出都重新抽取。
+        /// </summary>
+        public static System.Drawing.Bitmap? GetBitmap(string path, int iconIndex = -1, bool small = true)
+        {
+            if (string.IsNullOrEmpty(path)) return null;
+            IntPtr h = GetHIcon(path, iconIndex, small);
+            if (h == IntPtr.Zero) return null;
+            try
+            {
+                using var icon = System.Drawing.Icon.FromHandle(h);
+                return icon.ToBitmap();
+            }
+            catch
+            {
+                return null;
+            }
+            finally
+            {
+                DestroyIcon(h);
+            }
+        }
+
         // ---------- 任务栏跳转列表用的图标文件缓存 ----------
         // JumpTask.IconResourcePath 只认"图标资源文件"(exe/dll/ico)，不能直接吃 ImageSource，
         // 也不能指向 .lnk（Shell 不会解析）。这里把图标抽成 .ico 落到缓存目录，路径稳定可复用。
