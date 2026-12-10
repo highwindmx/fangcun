@@ -38,9 +38,12 @@ namespace Fangcun
         private static WinForms.ContextMenuStrip? _menu;
         private static readonly List<WinForms.ToolStripDropDown> _openMenus = new();
 
-        // 第二次左键按下时立刻在后台做空白判定（UIA/Shell 调用很重），
-        // 避免像原实现那样等双击动作已经生效（文件夹已打开）后才去判定，造成误弹。
-        private static Task<MenuTarget?>? _checkTask;
+        // 第二次左键按下时，必须在【钩子线程（STA）同步】做完 UIA 空白判定。
+        // 旧实现丢到 Task.Run：后台真正执行 FromPoint 时，双击已经生效（文件被选中/目录被切换），
+        // 看到的是“事后”的界面 —— 这正是“文件夹空白双击先闪一下、再次双击才有效”和
+        // “列表视图右侧空白双击无效”的根因。只有较慢的 Shell 目录读取留在后台，最多等 300ms。
+        private static MenuTarget? _pendingTarget;
+        private static Task<string?>? _folderTask;
         private static int _checkSeq;
 
         // 菜单图标缓存：按来源路径+索引缓存 16px 位图，菜单反复弹出不必重复抽取图标
@@ -86,7 +89,8 @@ namespace Fangcun
         {
             _lastDownTick = 0;
             _doubleCandidate = false;
-            _checkTask = null;
+            _pendingTarget = null;
+            _folderTask = null;
             Interlocked.Increment(ref _checkSeq);
         }
 
@@ -122,15 +126,17 @@ namespace Fangcun
                 }
                 else if (msg == NativeMethods.WM_LBUTTONUP && _menu == null && _doubleCandidate)
                 {
-                    // 第二次抬起：不再重新做命中判定（那时文件夹可能已经被打开），
-                    // 直接使用第二次按下时那个后台判定结果；未完成则在很短时间内等它。
+                    // 第二次抬起：直接使用第二次按下时同步判定好的目标，不再重新命中。
                     var pt = _doublePoint;
-                    var task = _checkTask;
+                    var target = _pendingTarget;
+                    var folderTask = _folderTask;
                     int seq = Volatile.Read(ref _checkSeq);
                     _doubleCandidate = false;
                     _lastDownTick = 0;
-                    _checkTask = null;
-                    if (task != null) _ = ShowWhenReadyAsync(task, pt, seq);
+                    _pendingTarget = null;
+                    _folderTask = null;
+                    App.Log($"[快收] 二次抬起 seq={seq} target={(target == null ? "无" : target.Kind)} folderTask={(folderTask == null ? "无" : "有")}");
+                    if (target != null) _ = ShowWhenReadyAsync(target, folderTask, pt, seq);
                 }
             }
             return NativeMethods.CallNextHookEx(_hook, nCode, wParam, lParam);
@@ -168,13 +174,23 @@ namespace Fangcun
                 _doublePoint = pt;
                 _lastDownTick = 0;
 
-                // 先在钩子里做最便宜的窗口类预筛：绝大多数双击（编辑器、浏览器、对话框）直接排除，
-                // 不再为它们启动 UIA/Shell 后台任务。
+                // 二次按下这一刻同步判定：此时系统还没处理“双击打开/选中”，
+                // FromPoint 看到的是用户真正点中的东西。放到后台线程就会看到“事后”界面。
                 var probe = ProbeUnderlying(pt);
-                Interlocked.Increment(ref _checkSeq);
-                _checkTask = probe == null
-                    ? null
-                    : Task.Run(() => EvaluateMenuTarget(pt, probe));
+                int seq = Interlocked.Increment(ref _checkSeq);
+                App.Log($"[快收] 二次按下 seq={seq} at=({pt.X},{pt.Y}) probe={(probe == null ? "无" : probe.Class + "/" + probe.Title)} fence={App.IsPointOverVisibleFence(pt.X, pt.Y)}");
+                if (probe == null) { _pendingTarget = null; return; }
+
+                MenuTarget? target = EvaluateMenuTarget(pt, probe);
+                _pendingTarget = target;
+                App.Log($"[快收] 判定结果 seq={seq} kind={target?.Kind ?? "无"}");
+
+                // Shell 目录读取较慢且只影响“加入收藏”项，留在后台；最多等 300ms。
+                if (target != null && (probe.Class == "CabinetWClass" || probe.Class == "ExploreWClass"))
+                {
+                    var root = probe.Root;
+                    _folderTask = Task.Run(() => GetExplorerFolder(root));
+                }
                 return;
             }
 
@@ -210,17 +226,24 @@ namespace Fangcun
             ResetDoubleClick();
         }
 
-        // 后台判定完成后再弹菜单。菜单只能由 UI 线程创建/显示，所以这里 await 后回到 Dispatcher。
-        // 最多再等 500ms：UIA 遇到资源管理器卡顿时宁可这次不弹，也不要过几秒突然弹出。
-        private static async Task ShowWhenReadyAsync(Task<MenuTarget?> task, NativeMethods.POINT pt, int seq)
+        // 二次抬起后再弹菜单。目标已在二次按下时同步判定完毕，这里只等较慢的 Shell 目录读取。
+        // 用 Background 优先级：让这次抬起消息先被目标窗口处理完，菜单才显示，
+        // 避免菜单刚弹出就被“双击后抢焦点”的窗口瞬间关掉（用户看到的“闪一下”）。
+        private static async Task ShowWhenReadyAsync(MenuTarget target, Task<string?>? folderTask,
+            NativeMethods.POINT pt, int seq)
         {
             try
             {
-                var completed = await Task.WhenAny(task, Task.Delay(500)).ConfigureAwait(false);
-                if (completed != task) return;
-                var target = await task.ConfigureAwait(false);
-                if (target == null) return;
-                if (seq != Volatile.Read(ref _checkSeq)) return;
+                string? folder = null;
+                if (folderTask != null)
+                {
+                    var completed = await Task.WhenAny(folderTask, Task.Delay(300)).ConfigureAwait(false);
+                    if (completed == folderTask)
+                    {
+                        try { folder = await folderTask.ConfigureAwait(false); } catch { }
+                    }
+                }
+                if (seq != Volatile.Read(ref _checkSeq)) { App.Log($"[快收] 弹菜单取消 seq={seq} 已被重置"); return; }
                 if (!_enabled || App.IsShuttingDown) return;
 
                 var app = System.Windows.Application.Current;
@@ -232,14 +255,17 @@ namespace Fangcun
                         if (!_enabled || App.IsShuttingDown) return;
                         if (seq != Volatile.Read(ref _checkSeq)) return;
 
-                        // 兜底：从“第二次按下”到“真正弹菜单”之间，用户的双击可能已经打开了
-                        // 文件夹/程序，鼠标下换成了别的窗口（或同一个资源管理器窗口切换了目录）。
-                        // 这类情况不该再弹快收，否则就会“双击打开文件夹也触发”。
-                        if (RootUnderPoint(pt) != target.Root) return;
-                        if (!string.Equals(WindowTitle(target.Root), target.Title, StringComparison.Ordinal))
+                        // 只校验“窗口还是同一个”：同一资源管理器窗口即使因双击切换了目录，
+                        // 标题会变但这是用户要的快收场景，不能因标题变化把菜单吞掉。
+                        IntPtr nowRoot = RootUnderPoint(pt);
+                        if (nowRoot != IntPtr.Zero && target.Root != IntPtr.Zero && nowRoot != target.Root)
+                        {
+                            App.Log($"[快收] 弹菜单取消：root 变了 {target.Root.ToInt64():X}->{nowRoot.ToInt64():X}");
                             return;
+                        }
 
-                        ShowMenu(pt, target.ExplorerFolder);
+                        App.Log($"[快收] 弹菜单 seq={seq} kind={target.Kind}");
+                        ShowMenu(pt, folder);
                         // 桌面双击会把桌面激活，挂在桌面下的围栏可能被系统提到普通窗口之上；
                         // 快收弹完立即把「置底」围栏重新沉回去（置顶/窗口模式保持用户选择）。
                         App.RestoreBottomFenceZOrder();
@@ -249,7 +275,7 @@ namespace Fangcun
                     {
                         App.Log($"收藏夹菜单异常：{ex}");
                     }
-                }), DispatcherPriority.Input);
+                }), DispatcherPriority.Background);
             }
             catch (Exception ex)
             {
@@ -310,6 +336,26 @@ namespace Fangcun
                 IntPtr root = NativeMethods.GetAncestor(under, NativeMethods.GA_ROOT);
                 if (root == IntPtr.Zero) root = under;
                 string cls = ClassName(root);
+
+                // 围栏是 AllowsTransparency 分层窗，整个窗口矩形都参与命中测试：
+                // 视觉上的“桌面空白”只要落在围栏矩形内，WindowFromPoint 就返回围栏窗口，
+                // 于是桌面双击永远被判成“点在围栏上”而不弹快收。
+                // 这里用 UIA 精判：确实压在条目/按钮/文字上才拦截；否则穿透到桌面。
+                if (cls.StartsWith("HwndWrapper[Fangcun", StringComparison.Ordinal))
+                {
+                    if (FenceContentAt(pt)) return null;
+                    IntPtr desktop = NativeMethods.FindWindow("Progman", null);
+                    if (desktop == IntPtr.Zero) return null;
+                    App.Log($"[快收] 围栏透明区穿透为桌面 at=({pt.X},{pt.Y}) fence=0x{root.ToInt64():X}");
+                    return new RootProbe
+                    {
+                        Root = desktop,
+                        Class = "Progman",
+                        Title = WindowTitle(desktop),
+                        PassthroughFence = true
+                    };
+                }
+
                 if (cls != "Progman" && cls != "WorkerW"
                     && cls != "CabinetWClass" && cls != "ExploreWClass")
                     return null;
@@ -328,13 +374,35 @@ namespace Fangcun
             public IntPtr Root { get; set; }
             public string Class { get; set; } = "";
             public string Title { get; set; } = "";
+            public bool PassthroughFence { get; set; }   // 由围栏透明区穿透而来
+        }
+
+        // 点是否真的压在围栏的可交互内容上（条目/标题/按钮）。
+        // 围栏透明背景不算 —— 视觉上它就是桌面空白。
+        private static bool FenceContentAt(NativeMethods.POINT pt)
+        {
+            try
+            {
+                var el = AutomationElement.FromPoint(new System.Windows.Point(pt.X, pt.Y));
+                for (int i = 0; i < 12 && el != null; i++)
+                {
+                    var ct = el.Current.ControlType;
+                    if (ct.Equals(ControlType.DataItem) || ct.Equals(ControlType.ListItem)
+                        || ct.Equals(ControlType.Button) || ct.Equals(ControlType.Text)
+                        || ct.Equals(ControlType.Hyperlink) || ct.Equals(ControlType.Edit))
+                        return true;
+                    el = TreeWalker.ControlViewWalker.GetParent(el);
+                }
+            }
+            catch { return true; }   // 判不了就保守拦截，不误弹
+            return false;
         }
 
         private sealed class MenuTarget
         {
             public IntPtr Root { get; set; }
             public string Title { get; set; } = "";
-            public string? ExplorerFolder { get; set; }
+            public string Kind { get; set; } = "桌面";   // 仅用于日志
         }
 
         private static IntPtr RootUnderPoint(NativeMethods.POINT pt)
@@ -352,24 +420,25 @@ namespace Fangcun
             try
             {
                 if (!_enabled || App.IsShuttingDown) return null;
-                if (App.IsPointOverVisibleFence(pt.X, pt.Y)) return null;   // 点在围栏上不算桌面空白
+                // 穿透围栏透明区而来的桌面点不再二次拦截；普通桌面点仍按矩形排除。
+                if (!probe.PassthroughFence && App.IsPointOverVisibleFence(pt.X, pt.Y)) return null;
 
                 if (probe.Class == "Progman" || probe.Class == "WorkerW")
                 {
-                    return IsDesktopBlank(pt)
-                        ? new MenuTarget { Root = probe.Root, Title = probe.Title }
+                    bool blank = IsDesktopBlank(pt);
+                    App.Log($"[快收] 桌面判定 blank={blank}");
+                    return blank
+                        ? new MenuTarget { Root = probe.Root, Title = probe.Title, Kind = "桌面" }
                         : null;
                 }
 
                 if (probe.Class == "CabinetWClass" || probe.Class == "ExploreWClass")
                 {
-                    if (!IsExplorerBlank(pt)) return null;
-                    return new MenuTarget
-                    {
-                        Root = probe.Root,
-                        Title = probe.Title,
-                        ExplorerFolder = GetExplorerFolder(probe.Root)
-                    };
+                    bool blank = IsExplorerBlank(pt);
+                    App.Log($"[快收] 资源管理器判定 blank={blank}");
+                    return blank
+                        ? new MenuTarget { Root = probe.Root, Title = probe.Title, Kind = "资源管理器" }
+                        : null;
                 }
             }
             catch (Exception ex)
@@ -435,9 +504,11 @@ namespace Fangcun
                 var el = AutomationElement.FromPoint(new System.Windows.Point(pt.X, pt.Y));
                 var walker = TreeWalker.ControlViewWalker;
                 bool inFileView = false;
+                var chainLog = new List<string>();
                 for (int depth = 0; el != null && depth < 16; depth++)
                 {
                     var ct = el.Current.ControlType;
+                    chainLog.Add($"{ct.ProgrammaticName.Replace("ControlType.", "")}#{el.Current.ClassName}");
                     if (ct.Equals(ControlType.ListItem) || ct.Equals(ControlType.DataItem)
                         || ct.Equals(ControlType.TreeItem) || ct.Equals(ControlType.Tree)
                         || ct.Equals(ControlType.Header) || ct.Equals(ControlType.HeaderItem)
@@ -445,7 +516,10 @@ namespace Fangcun
                         || ct.Equals(ControlType.Edit) || ct.Equals(ControlType.Button)
                         || ct.Equals(ControlType.ToolBar) || ct.Equals(ControlType.MenuBar)
                         || ct.Equals(ControlType.StatusBar))
+                    {
+                        App.Log($"[快收] 资源管理器不空白 at=({pt.X},{pt.Y}) 命中={ct.ProgrammaticName} 链={string.Join(">", chainLog)}");
                         return false;
+                    }
 
                     if (ct.Equals(ControlType.List) || ct.Equals(ControlType.DataGrid)
                         || ct.Equals(ControlType.Table))
@@ -465,6 +539,8 @@ namespace Fangcun
                     if (parent == null || parent == el) break;
                     el = parent;
                 }
+                if (!inFileView)
+                    App.Log($"[快收] 资源管理器不在文件区 at=({pt.X},{pt.Y}) 链={string.Join(">", chainLog)}");
                 return inFileView;   // 在文件区里且全程没命中任何条目/控件 = 空白
             }
             catch { }
@@ -791,7 +867,8 @@ namespace Fangcun
 
         private static void CloseMenu()
         {
-            _checkTask = null;
+            _pendingTarget = null;
+            _folderTask = null;
             Interlocked.Increment(ref _checkSeq);
             var menus = _openMenus.ToArray();
             _openMenus.Clear();
