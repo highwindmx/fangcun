@@ -123,6 +123,10 @@ namespace Fangcun
             SystemEvents.UserPreferenceChanged += OnUserPrefChanged;
             if (_fence.Style.UseWallpaperTint) ApplyWallpaperTint();
 
+            // 重命名编辑态：窗口失去激活时立即收尾，避免 TextBox 卡在编辑态。
+            // （激活失败、焦点从未建立的场景再由 StartRename 的焦点检查与心跳兜底。）
+            Deactivated += (_, _) => { if (!_closed) CommitRename("窗口失焦"); };
+
             Loaded += (_, _) =>
             {
                 _titleBarHeight = Math.Max(26, TitleBar.ActualHeight);
@@ -548,10 +552,21 @@ namespace Fangcun
         // 钩子已收敛到 App 层单例（一个进程只装一条 WH_MOUSE_LL），这里只提供本窗口的判定入口。
         public void ClearSelectionIfOutside(int screenX, int screenY)
         {
-            if (_hwnd == IntPtr.Zero || !_fence.Items.Any(x => x.IsSelected)) return;
+            // 低频钩子回调：无选中项且不在重命名态就直接返回，连 GetWindowRect 都不做
+            bool renaming = TitleEdit.Visibility == Visibility.Visible;
+            if (_hwnd == IntPtr.Zero || (!renaming && !_fence.Items.Any(x => x.IsSelected))) return;
             NativeMethods.GetWindowRect(_hwnd, out NativeMethods.RECT r);
             bool inside = screenX >= r.Left && screenX <= r.Right && screenY >= r.Top && screenY <= r.Bottom;
-            if (!inside) Dispatcher.BeginInvoke((Action)ClearSelection);
+            if (!inside)
+            {
+                // 重命名编辑态兜底：点围栏外时 TextBox 未必能收到 LostFocus（例如点中的是另一个
+                // WS_EX_NOACTIVATE 围栏/桌面，焦点根本没转移），会导致编辑态卡死、标题变成 HTCLIENT、
+                // NOACTIVATE 样式也不恢复——表现为围栏“点不动”，挪一下位置才恢复。
+                if (TitleEdit.Visibility == Visibility.Visible)
+                    Dispatcher.BeginInvoke((Action)(() => { if (!_closed) CommitRename("外部点击"); }));
+                if (_fence.Items.Any(x => x.IsSelected))
+                    Dispatcher.BeginInvoke((Action)ClearSelection);
+            }
         }
 
         // ---------- 桌面常驻：把窗口 owner 设为桌面 SHELLDLL_DefView（Win+D 不隐藏） ----------
@@ -678,6 +693,11 @@ namespace Fangcun
                     _reparented = false;
                     ReparentToDesktop();
                 }
+
+                // 编辑态兜底：TextBox 可见但焦点不在它身上（Activate 被拒 / LostFocus 丢失）→
+                // 自动收尾，避免围栏永久停在“标题拖不动、点击像没反应”的卡死态。
+                if (!_closed && TitleEdit.Visibility == Visibility.Visible && !TitleEdit.IsFocused)
+                    CommitRename("心跳无焦点");
 
                 // 壁纸变更轮询：仅自适应开启时，比对壁纸签名（路径|时间戳），变了就重算（兜底第三方换壁纸不触发系统事件）
                 if (_fence.Style.UseWallpaperTint)
@@ -1529,22 +1549,50 @@ namespace Fangcun
             TitleText.Visibility = Visibility.Collapsed;
             TitleEdit.Visibility = Visibility.Visible;
             TitleEdit.Focus();
+            Keyboard.Focus(TitleEdit);   // WPF 焦点与 Win32 激活是两套，两个都要设
             TitleEdit.SelectAll();
+
+            // 坑：后台进程调 Activate() 可能被 Windows 前台锁拒绝，此时 Focus() 静默失败，
+            // TextBox 可见却没有任何焦点 → LostFocus 永不触发 → 编辑态卡死：
+            // 标题区 WM_NCHITTEST 被判 HTCLIENT（拖不动）、NOACTIVATE 样式回不来（点击行为异常），
+            // 用户要再点一下/挪一下才恢复。500ms 后确认焦点，拿不到就自动退出编辑态。
+            var focusCheck = new DispatcherTimer(TimeSpan.FromMilliseconds(500),
+                DispatcherPriority.Background,
+                (s, _) =>
+                {
+                    (s as DispatcherTimer)?.Stop();
+                    if (!_closed && TitleEdit.Visibility == Visibility.Visible && !TitleEdit.IsFocused)
+                        CommitRename("激活失败");
+                }, Dispatcher);
+            focusCheck.Start();
         }
         private void MenuRename_Click(object sender, RoutedEventArgs e) => StartRename();
         private void TitleEdit_LostFocus(object sender, RoutedEventArgs e) => CommitRename();
         private void TitleEdit_KeyDown(object sender, KeyEventArgs e)
         {
             if (e.Key == Key.Enter) CommitRename();
-            else if (e.Key == Key.Escape) { TitleEdit.Visibility = Visibility.Collapsed; TitleText.Visibility = Visibility.Visible; SetNoActivate(true); }
+            else if (e.Key == Key.Escape) CancelRename();
         }
-        private void CommitRename()
+
+        // 退出编辑态：幂等。统一在这里按当前层叠模式恢复 NOACTIVATE——
+        // 原来写死 SetNoActivate(true)，窗口模式下重命名一次后会被错误地变成“不激活”。
+        private void CommitRename(string? reason = null)
         {
+            if (TitleEdit.Visibility != Visibility.Visible) return;
             if (!string.IsNullOrWhiteSpace(TitleEdit.Text)) _fence.Title = TitleEdit.Text;
             TitleEdit.Visibility = Visibility.Collapsed;
             TitleText.Visibility = Visibility.Visible;
-            SetNoActivate(true);    // 恢复默认不激活样式
+            SetNoActivate(_fence.LayerMode != LayerMode.Window);
+            if (!string.IsNullOrEmpty(reason)) Log($"CommitRename({reason}): '{_fence.Title}'");
             Save();
+        }
+
+        private void CancelRename()
+        {
+            if (TitleEdit.Visibility != Visibility.Visible) return;
+            TitleEdit.Visibility = Visibility.Collapsed;
+            TitleText.Visibility = Visibility.Visible;
+            SetNoActivate(_fence.LayerMode != LayerMode.Window);
         }
 
         // ---------- 右键菜单（围栏） ----------

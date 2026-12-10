@@ -5,20 +5,17 @@
 把桌面上的两类东西分别收起来：**围栏**收图标，**栖窗**收窗口，**抽屉**展底栏，**快收**添收藏。
 
 -   **围栏模式**
-
-    <img src="docs/demo-fence.png" width="700" alt="围栏模式">
-
+    
+    ![围栏模式](docs/demo-fence.png)
 -   **栖窗模式**
-
-    <img src="docs/demo-sidebar.png" width="700" alt="栖窗模式">
-
--   **抽屉模式**
-
-    <img src="docs/demo-drawer.png" width="700" alt="抽屉模式">
-
--   **快收模式**
-
-    <img src="docs/demo-quickcollect.png" width="700" alt="快收模式">
+    
+    ![栖窗模式](docs/demo-sidebar.png)
+-   **抽屉模式（任务栏右击）**
+    
+    ![抽屉模式](docs/demo-drawer.png)
+-   **快收模式（资源管理器双击）**
+    
+    ![快收模式](docs/demo-quickcollect.png)
 
 ## 系统要求
 
@@ -103,4 +100,6 @@ fangcun/
 
 本项目基于 [GNU General Public License v3.0](LICENSE) 开源，版权 © 2026 highwindmx。
 
-你可以自由使用、修改和分发本项目的代码，但任何衍生作品必须以相同的 GPL-3.0 许可证发布。 Powered by WorkBuddy
+你可以自由使用、修改和分发本项目的代码，但任何衍生作品必须以相同的 GPL-3.0 许可证发布。
+
+Powered by WorkBuddy/TRAE

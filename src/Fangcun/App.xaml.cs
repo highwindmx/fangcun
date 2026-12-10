@@ -220,9 +220,9 @@ namespace Fangcun
                 menu.Items.Add(drawerIcon);
 
                 // 类 Listary：桌面/资源管理器空白处双击弹出“快收”。
-                // 托盘这里是「快收设置…」入口：开关、添加/删除、排序、改名、图标统一在设置窗里维护，
+                // 托盘这里是「快收设置」入口：开关、添加/删除、排序、改名、图标统一在设置窗里维护，
                 // 快收菜单本身只负责打开收藏的文件夹。
-                var favSettings = new ToolStripMenuItem("快收设置…")
+                var favSettings = new ToolStripMenuItem("快收设置")
                 {
                     ToolTipText = "启用/关闭快收，并管理收藏文件夹：添加、删除、手动排序、自定义名称与图标"
                 };

@@ -21,7 +21,7 @@ namespace Fangcun
     /// WH_MOUSE_LL 能拿到两次左键按下，再配合 UI Automation 判断是否落在空白处。
     /// 钩子里只做轻量判定：第二次按下瞬间把 UIA 判定丢到后台线程，抬起后再异步弹菜单，
     /// 绝不在钩子回调里跑消息循环或跨进程 COM。
-    /// 收藏项管理（增删/排序/改名/图标）统一由托盘「快收设置…」维护，菜单只负责打开文件夹。
+    /// 收藏项管理（增删/排序/改名/图标）统一由托盘「快收设置」维护，菜单只负责打开文件夹。
     /// </summary>
     internal static class FavoritesMenu
     {
@@ -109,7 +109,7 @@ namespace Fangcun
                     // ContextMenuStrip 自带的“点外部关闭”在这种混合环境里不生效。
                     if (_menu != null)
                     {
-                        HandleClickWhileMenuOpen(msg, hs.pt);
+                        HandleClickWhileMenuOpen(hs.pt);
                     }
                     else if (msg == NativeMethods.WM_LBUTTONDOWN)
                     {
@@ -184,10 +184,12 @@ namespace Fangcun
 
         // 菜单打开期间的点击：
         // 1) 点在菜单上 → 交给菜单自己处理，并清掉双击候选；
-        // 2) 点在菜单外 → 关闭菜单，并把这一击当作“下一次双击的第一击”。
-        // 原实现这里直接 ResetDoubleClick()，导致关闭菜单的那一下吃掉了用户下一次双击的第一击，
-        // 必须再等过系统双击间隔后重新点两下才有反应——这就是“唤起后再双击有时失效”的主因。
-        private static void HandleClickWhileMenuOpen(int msg, NativeMethods.POINT pt)
+        // 2) 点在菜单外 → 同步脱离菜单态并关闭菜单，但【不】把这一击记成下一次双击的第一击。
+        // 早期实现用 ResetDoubleClick() 吃掉下一次双击的第一击；改成“播种第一击”后，
+        // 若用户紧接着双击（关菜单那一击与第二击在双击时间内、位置相近），第一击会被误判成第二次点击，
+        // 第二击又被当成三击重置 —— 表现正是“关闭后还要再单击一下才能重新双击唤起”。
+        // 关键点：避免吞掉点击靠的是【同步清空 _menu】，绝不是把关闭点击计入双击状态。
+        private static void HandleClickWhileMenuOpen(NativeMethods.POINT pt)
         {
             var menu = _menu;
             if (IsPointInOpenMenu(pt))
@@ -203,18 +205,9 @@ namespace Fangcun
             ScheduleCloseMenu(menu);
             RestoreFenceZOrderSoon();
 
-            if (msg == NativeMethods.WM_LBUTTONDOWN)
-            {
-                _checkTask = null;
-                Interlocked.Increment(ref _checkSeq);
-                _doubleCandidate = false;
-                _lastDownTick = NativeMethods.GetTickCount64();
-                _lastDownPoint = pt;
-            }
-            else
-            {
-                ResetDoubleClick();
-            }
+            // 无论左右键：关闭菜单的那一次点击都不参与双击判定。
+            // 下一次双击从用户的第一击重新计时，无论他停多久、点在哪里都不会被这一击错位配对。
+            ResetDoubleClick();
         }
 
         // 后台判定完成后再弹菜单。菜单只能由 UI 线程创建/显示，所以这里 await 后回到 Dispatcher。
@@ -669,7 +662,7 @@ namespace Fangcun
         }
 
         // ---------- 菜单 ----------
-        // 快收菜单只负责“打开收藏的文件夹”；添加/删除/排序/改名/换图标统一到托盘「快收设置…」里，
+        // 快收菜单只负责“打开收藏的文件夹”；添加/删除/排序/改名/换图标统一到托盘「快收设置」里，
         // 因此这里不再画内联回收站，改为显示每个收藏项自己的图标（自定义图标或文件夹默认图标）。
         private static void ShowMenu(NativeMethods.POINT pt, string? explorerFolder)
         {
@@ -696,7 +689,7 @@ namespace Fangcun
 
             if (favorites.Count == 0)
             {
-                menu.Items.Add(new WinForms.ToolStripMenuItem("暂无收藏（托盘「快收设置…」中添加）")
+                menu.Items.Add(new WinForms.ToolStripMenuItem("暂无收藏（托盘「快收设置」中添加）")
                 {
                     Enabled = false
                 });
