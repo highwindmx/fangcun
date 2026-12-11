@@ -536,24 +536,79 @@ namespace Fangcun
             try
             {
                 var el = AutomationElement.FromPoint(new System.Windows.Point(screenPt.X, screenPt.Y));
-                if (el == null) return false;
-                // 进入本函数前 EvaluateMenuTarget 已确认 root 是 Progman/WorkerW（桌面），
-                // 因此只要没点中任何"项"就算空白——FromPoint 可能返回桌面根元素而非 ListView，
-                // 不能强求命中 SysListView32 才认空白，否则快收在桌面永不弹。
-                var walker = TreeWalker.ControlViewWalker;
-                AutomationElement? cur = el;
-                for (int depth = 0; cur != null && depth < 10; depth++)
+                if (el != null)
                 {
-                    var ct = cur.Current.ControlType;
-                    if (ct.Equals(ControlType.ListItem) || ct.Equals(ControlType.DataItem)
-                        || ct.Equals(ControlType.TreeItem) || ct.Equals(ControlType.HeaderItem))
-                        return false;   // 点在图标/项上，让系统自己处理双击
-                    cur = walker.GetParent(cur);
+                    // 快路径：UIA 有时能直接给出 ListItem（图标），命中即判非空白。
+                    var walker = TreeWalker.ControlViewWalker;
+                    AutomationElement? cur = el;
+                    for (int depth = 0; cur != null && depth < 10; depth++)
+                    {
+                        var ct = cur.Current.ControlType;
+                        if (ct.Equals(ControlType.ListItem) || ct.Equals(ControlType.DataItem)
+                            || ct.Equals(ControlType.TreeItem) || ct.Equals(ControlType.HeaderItem))
+                            return false;
+                        cur = walker.GetParent(cur);
+                    }
                 }
-                return true;   // 桌面根区域内且未命中任何项 = 空白
             }
             catch { }
-            return false;
+
+            // 【最终判定走 MSAA】UIA 对桌面图标不可靠：
+            //   1) FromPoint 有时只返回 List 容器，图标与空白返回完全相同；
+            //   2) BoundingRectangle 会偶发异常值——实测同一进程两次调用，桌面 List 矩形
+            //      一次 (-1920,0,3840,1200)（正确物理值），一次 (-2880,0,5760,1800)（又把物理乘了 1.5）；
+            //      图标矩形在 336 与 -960 之间跳。按用户排查建议第 4 条，这类极端值一律不可用。
+            // 因此不再用矩形做点包含，改由系统命中测试直接给角色。
+            return IsMsaaDesktopBlank(screenPt);
+        }
+
+        // MSAA 空白判定：AccessibleObjectFromPoint 由系统直接命中测试，不依赖任何矩形换算。
+        // 采用【白名单】：只有明确是桌面容器（LIST 列表 / CLIENT 客户区）才算空白；
+        // 图标(LISTITEM 34)、图标文字、按钮等一律判非空白 —— 宁可漏弹快收，也不误吞双击。
+        private static bool IsMsaaDesktopBlank(NativeMethods.POINT pt)
+        {
+            IntPtr pacc = IntPtr.Zero;
+            try
+            {
+                int hr = NativeMethods.AccessibleObjectFromPoint(pt, out pacc, out var child);
+                if (hr != 0 || pacc == IntPtr.Zero)
+                {
+                    App.Log($"[快收] MSAA 取对象失败 hr=0x{hr:X} at=({pt.X},{pt.Y})");
+                    return false;   // 判不了就不弹，避免误吞双击
+                }
+                var vtbl = Marshal.ReadIntPtr(pacc);
+                var getRole = Marshal.GetDelegateForFunctionPointer<NativeMethods.GetAccRoleFn>(
+                    Marshal.ReadIntPtr(vtbl, 13 * IntPtr.Size));
+                int rhr = getRole(pacc, ref child, out var roleVar);
+                if (rhr != 0)
+                {
+                    App.Log($"[快收] MSAA 取角色失败 hr=0x{rhr:X}");
+                    return false;
+                }
+                int role = (int)roleVar.llVal;
+                bool blank = role == NativeMethods.ROLE_SYSTEM_LIST
+                          || role == NativeMethods.ROLE_SYSTEM_CLIENT;
+                App.Log($"[快收] MSAA role={role} blank={blank} at=({pt.X},{pt.Y})");
+                return blank;
+            }
+            catch (Exception ex)
+            {
+                App.Log($"[快收] MSAA 判定异常：{ex.Message}");
+                return false;
+            }
+            finally
+            {
+                if (pacc != IntPtr.Zero)
+                {
+                    try
+                    {
+                        var rel = Marshal.GetDelegateForFunctionPointer<NativeMethods.ReleaseComFn>(
+                            Marshal.ReadIntPtr(Marshal.ReadIntPtr(pacc), 2 * IntPtr.Size));
+                        rel(pacc);
+                    }
+                    catch { }
+                }
+            }
         }
 
         // ---------- 资源管理器空白 ----------

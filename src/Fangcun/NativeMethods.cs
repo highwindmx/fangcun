@@ -396,6 +396,31 @@ namespace Fangcun
 
         // LVHITTESTINFO 已移除（跨进程 LVM_HITTEST 是 explorer 崩溃根因，改用 UIA）。
 
+        // ---------- MSAA：桌面图标命中判定 ----------
+        // UIA 的 AutomationElement.FromPoint 对桌面 SysListView32 返回极不稳定：
+        // 有时给 ListItem（正确），有时只给 List 容器、且矩形坐标系还会在物理/逻辑之间漂移
+        // （实测同一进程两次调用，List 矩形一次 (-2880,0,5760,1800)、一次 (-1920,0,3840,1200)）。
+        // MSAA 的 AccessibleObjectFromPoint 由系统直接做命中测试，稳定返回 role：
+        //   33=ROLE_SYSTEM_LIST（桌面空白）、34=ROLE_SYSTEM_LISTITEM（图标）、20=ROLE_SYSTEM_ICON。
+        // 只读 COM 调用，不跨进程传结构体指针（与已废弃的 LVM_HITTEST 不同，不会崩 explorer）。
+        [StructLayout(LayoutKind.Explicit, Size = 24)]
+        public struct MSAA_VARIANT
+        {
+            [FieldOffset(0)] public ushort vt;
+            [FieldOffset(8)] public long llVal;
+        }
+
+        [DllImport("oleacc.dll")]
+        public static extern int AccessibleObjectFromPoint(POINT pt, out IntPtr pacc, out MSAA_VARIANT pvarChild);
+
+        public delegate int GetAccRoleFn(IntPtr self, ref MSAA_VARIANT varChild, out MSAA_VARIANT pvarRole);
+        public delegate int ReleaseComFn(IntPtr self);
+
+        public const int ROLE_SYSTEM_CLIENT = 10;
+        public const int ROLE_SYSTEM_LIST = 33;
+        public const int ROLE_SYSTEM_LISTITEM = 34;
+        public const int ROLE_SYSTEM_ICON = 20;
+
         // 全局低级鼠标/键盘钩子回调签名（WH_MOUSE_LL / WH_KEYBOARD_LL 共用）
         public delegate IntPtr HookProc(int nCode, IntPtr wParam, IntPtr lParam);
 
