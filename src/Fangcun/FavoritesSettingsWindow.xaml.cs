@@ -44,7 +44,7 @@ namespace Fangcun
 
         public ObservableCollection<FavoriteFolder> Favorites => App.Config.FavoriteFolders;
 
-        // 双击快收总开关：与配置文件保持同一来源
+        // 快收总开关：与配置文件保持同一来源
         public bool Enabled
         {
             get => App.Config.FavoritesDoubleClickEnabled;
@@ -54,6 +54,22 @@ namespace Fangcun
                 App.Config.FavoritesDoubleClickEnabled = value;
                 App.Save();
                 FavoritesMenu.SetEnabled(value);
+                OnPropertyChanged();
+            }
+        }
+
+        // 唤起方式下拉：0=双击空白处，1=Ctrl+双击，2=Shift+双击
+        public int TriggerIndex
+        {
+            get => (int)App.Config.FavoritesTrigger;
+            set
+            {
+                if (value < 0) return;   // ComboBox 尚未选中时的 -1，忽略
+                var mode = (FavoritesTriggerMode)value;
+                if (App.Config.FavoritesTrigger == mode) return;
+                App.Config.FavoritesTrigger = mode;
+                App.Save();
+                FavoritesMenu.ResetPendingState();
                 OnPropertyChanged();
             }
         }
@@ -92,6 +108,70 @@ namespace Fangcun
             App.Save();
         }
 
+        // 手动添加 Windows 快捷方式（.lnk），可多选。
+        // 复用围栏那套 ShellOpen.ResolveShortcut：解析真实目标取无箭头图标，Path 仍保留 .lnk 本身
+        // （参数 / 工作目录 / 提权语义都在 .lnk 里，打开时由 ShellOpen.Open 统一处理）。
+        private void AddShortcut_Click(object sender, RoutedEventArgs e)
+        {
+            var dlg = new OpenFileDialog
+            {
+                Title = "选择要加入快收的快捷方式（可多选）",
+                Filter = "快捷方式 (*.lnk)|*.lnk",
+                CheckFileExists = true,
+                Multiselect = true
+            };
+            if (dlg.ShowDialog(this) != true) return;
+
+            FavoriteFolder? first = null;
+            foreach (string path in dlg.FileNames)
+            {
+                if (string.IsNullOrWhiteSpace(path)) continue;
+
+                var existing = Favorites.FirstOrDefault(f =>
+                    !f.IsSeparator &&
+                    string.Equals(f.Path, path, StringComparison.OrdinalIgnoreCase));
+                if (existing != null)
+                {
+                    first ??= existing;
+                    continue;
+                }
+
+                var t = Fangcun.Xichuang.ShellOpen.ResolveShortcut(path);
+                string name = System.IO.Path.GetFileNameWithoutExtension(path); // 去掉 .lnk 后缀
+                var fav = new FavoriteFolder
+                {
+                    Path = path,
+                    Name = name,
+                    TargetPath = t?.TargetPath,
+                    // .lnk 自定义图标（IconLocation）可能是通用 exe 里的真图标，保留它，否则图标会"消失"。
+                    // IconIndex 用解析值；围栏那边默认 0，这里保持一致。
+                    IconPath = string.IsNullOrEmpty(t?.IconLocation) ? null : t!.IconLocation,
+                    IconIndex = t?.IconIndex ?? 0
+                };
+                Favorites.Insert(0, fav);
+                first ??= fav;
+            }
+
+            if (first != null)
+            {
+                ListFavorites.SelectedItem = first;
+                ListFavorites.ScrollIntoView(first);
+                App.Save();
+            }
+        }
+
+        // 插入分割线占位项，用于把快收菜单分组；可上移/下移/删除，不可改名。
+        private void AddSeparator_Click(object sender, RoutedEventArgs e)
+        {
+            var sep = new FavoriteFolder { IsSeparator = true };
+            int i = ListFavorites.SelectedIndex;
+            int insertAt = i >= 0 ? i + 1 : 0;   // 有选中项就插在它下面，方便按当前顺序分组
+            Favorites.Insert(insertAt, sep);
+            ListFavorites.SelectedItem = sep;
+            ListFavorites.ScrollIntoView(sep);
+            App.Save();
+        }
+
         private void MoveUp_Click(object sender, RoutedEventArgs e) => MoveSelected(-1);
 
         private void MoveDown_Click(object sender, RoutedEventArgs e) => MoveSelected(1);
@@ -122,7 +202,7 @@ namespace Fangcun
         private void SetIcon_Click(object sender, RoutedEventArgs e)
         {
             var fav = Selected;
-            if (fav == null) return;
+            if (fav == null || fav.IsSeparator) return;   // 分割线没有图标
 
             var dlg = new OpenFileDialog
             {
@@ -141,7 +221,7 @@ namespace Fangcun
         private void ResetIcon_Click(object sender, RoutedEventArgs e)
         {
             var fav = Selected;
-            if (fav == null) return;
+            if (fav == null || fav.IsSeparator) return;   // 分割线没有图标
 
             fav.IconPath = null;
             fav.IconIndex = -1;

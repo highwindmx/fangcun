@@ -178,6 +178,8 @@ namespace Fangcun
 
         // 读取窗口的所有者(owner)：GWL_HWNDPARENT 设为桌面 DefView 后，用 GetWindow(GW_OWNER) 验证是否生效
         public const int GW_OWNER = 4;
+        // z 序诊断：取窗口上方相邻窗口（判断围栏是否浮在普通窗口带）
+        public const uint GW_HWNDPREV = 3;
         [DllImport("user32.dll")]
         public static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
 
@@ -215,6 +217,16 @@ namespace Fangcun
         public const int VK_SHIFT = 0x10;
         public const int VK_CONTROL = 0x11;
         public const int VK_MENU = 0x12;
+        // Win+D 检测 + 快收菜单 ESC
+        public const int VK_LWIN = 0x5B;
+        public const int VK_RWIN = 0x5C;
+        public const int VK_D = 0x44;
+        public const int VK_ESCAPE = 0x1B;
+        public const int WH_KEYBOARD_LL = 13;
+        public const int WM_KEYDOWN = 0x0100;
+        public const int WM_KEYUP = 0x0101;
+        public const int WM_SYSKEYDOWN = 0x0104;
+        public const int WM_SYSKEYUP = 0x0105;
         [DllImport("user32.dll")]
         public static extern IntPtr WindowFromPoint(POINT point);
         [DllImport("user32.dll")]
@@ -225,6 +237,9 @@ namespace Fangcun
         public static extern int GetSystemMetrics(int nIndex);
         [DllImport("kernel32.dll")]
         public static extern ulong GetTickCount64();
+        // 鼠标真实物理位置（DPI 感知进程返回物理像素），用于与低级钩子 pt 交叉验证坐标是否被虚拟化
+        [DllImport("user32.dll")]
+        public static extern bool GetCursorPos(out POINT lpPoint);
         public const int WM_NCLBUTTONDOWN = 0x00A1;
         public const int WM_NCLBUTTONUP = 0x00A2;
         public const int WM_NCLBUTTONDBLCLK = 0x00A3;
@@ -381,8 +396,19 @@ namespace Fangcun
 
         // LVHITTESTINFO 已移除（跨进程 LVM_HITTEST 是 explorer 崩溃根因，改用 UIA）。
 
-        // 全局低级鼠标钩子回调签名
+        // 全局低级鼠标/键盘钩子回调签名（WH_MOUSE_LL / WH_KEYBOARD_LL 共用）
         public delegate IntPtr HookProc(int nCode, IntPtr wParam, IntPtr lParam);
+
+        // WH_KEYBOARD_LL 回调的 lParam：vkCode 是虚拟键码
+        [StructLayout(LayoutKind.Sequential)]
+        public struct KBDLLHOOKSTRUCT
+        {
+            public uint vkCode;
+            public uint scanCode;
+            public uint flags;
+            public uint time;
+            public IntPtr dwExtraInfo;
+        }
 
         // WH_MOUSE_LL 回调的 lParam 指向的结构：pt 为屏幕物理像素坐标（与 GetWindowRect 同坐标系）
         [StructLayout(LayoutKind.Sequential)]

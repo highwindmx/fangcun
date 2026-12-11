@@ -31,6 +31,22 @@ namespace Fangcun
         public static void UnregisterWindow(FenceWindow w) { lock (_windows) _windows.Remove(w); }
         private static FenceWindow[] SnapshotWindows() { lock (_windows) return _windows.ToArray(); }
 
+        // 快收唤出会激活桌面：owner=桌面的「置底」围栏会被 Windows 连带抬到普通窗口之上（浮起）。
+        // 根治办法（2026-12-11）：判定桌面双击的那一刻【同步】摘掉 Bottom 围栏的桌面 owner，
+        // 桌面激活时围栏已不"属于桌面"→ 不浮起；菜单关闭后恢复 owner 重新获得 Win+D 免疫。
+        // 摘/恢复都由【围栏自己】执行（快收只广播），置顶/窗口模式放过。
+        // 摘 owner 必须在全局鼠标钩子内、消息送达桌面之前调用，故用同步事件。
+        public static event Action? FavoritesOwnerDetach;
+        public static event Action? FavoritesOwnerRestore;
+        public static void NotifyFavoritesOwnerDetach()
+        {
+            try { FavoritesOwnerDetach?.Invoke(); } catch { }
+        }
+        public static void NotifyFavoritesOwnerRestore()
+        {
+            try { FavoritesOwnerRestore?.Invoke(); } catch { }
+        }
+
         // 全局低级鼠标钩子：全进程只装一个，遍历所有围栏判定"点击是否在围栏外"。
         // 原实现每个 FenceWindow 各自装一个 WH_MOUSE_LL，7 个围栏 = 7 条钩子串在链上，
         // 每次鼠标按下都要穿过 7 次托管回调，既费 CPU 又拖慢整个系统的输入响应。
@@ -54,13 +70,99 @@ namespace Fangcun
             _mouseProc = null;
         }
 
+        // 全局低级键盘钩子（与鼠标钩子同一进程单例）：
+        //  1) Win+D：系统把 owner=桌面的置底围栏连带抬到普通窗口之上（浮起）。检测到后
+        //     延迟一点等系统处理完，再让围栏【同栈原子重挂 owner】回到桌面 z 带。
+        //     这里只广播，重挂由围栏自己执行；不做 SendToBack（事后压 z 序会闪且牵连菜单）。
+        //  2) ESC：快收菜单 AutoClose=false 后不响应 ESC，由这里统一关菜单。
+        private static NativeMethods.HookProc? _keyboardProc;
+        private static IntPtr _keyboardHook = IntPtr.Zero;
+        private static bool _winKeyDown;
+        private static int _winDSeq;
+
+        private static void InstallGlobalKeyboardHook()
+        {
+            if (_keyboardHook != IntPtr.Zero) return;
+            _keyboardProc = KeyboardHookProc;
+            _keyboardHook = NativeMethods.SetWindowsHookEx(
+                NativeMethods.WH_KEYBOARD_LL, _keyboardProc,
+                NativeMethods.GetModuleHandle(null), 0);
+            if (_keyboardHook == IntPtr.Zero)
+                Log($"全局键盘钩子安装失败：Win32Error={Marshal.GetLastWin32Error()}");
+            else
+                Log("全局键盘钩子已启用（Win+D 重挂 owner / ESC 关快收菜单）");
+        }
+
+        private static void UninstallGlobalKeyboardHook()
+        {
+            if (_keyboardHook == IntPtr.Zero) return;
+            NativeMethods.UnhookWindowsHookEx(_keyboardHook);
+            _keyboardHook = IntPtr.Zero;
+            _keyboardProc = null;
+        }
+
+        private static IntPtr KeyboardHookProc(int nCode, IntPtr wParam, IntPtr lParam)
+        {
+            if (nCode >= 0 && _keyboardHook != IntPtr.Zero)
+            {
+                int msg = wParam.ToInt32();
+                if (msg == NativeMethods.WM_KEYDOWN || msg == NativeMethods.WM_SYSKEYDOWN
+                    || msg == NativeMethods.WM_KEYUP || msg == NativeMethods.WM_SYSKEYUP)
+                {
+                    try
+                    {
+                        var kb = Marshal.PtrToStructure<NativeMethods.KBDLLHOOKSTRUCT>(lParam);
+                        bool down = msg == NativeMethods.WM_KEYDOWN || msg == NativeMethods.WM_SYSKEYDOWN;
+                        int vk = (int)kb.vkCode;
+                        if (vk == NativeMethods.VK_LWIN || vk == NativeMethods.VK_RWIN)
+                        {
+                            _winKeyDown = down;
+                        }
+                        else if (down && vk == NativeMethods.VK_D && _winKeyDown)
+                        {
+                            // 钩子在 Win+D 到达 shell 之前抢到；此时重挂会被 shell 随后的处理覆盖。
+                            // 延迟到 shell 处理完（防抖取最后一次），再让围栏重挂 owner。
+                            int seq = Interlocked.Increment(ref _winDSeq);
+                            _ = System.Threading.Tasks.Task.Run(async () =>
+                            {
+                                await System.Threading.Tasks.Task.Delay(WinDReseatDelayMs);
+                                if (seq != Volatile.Read(ref _winDSeq)) return;
+                                var app = System.Windows.Application.Current;
+                                if (app == null) return;
+                                await app.Dispatcher.BeginInvoke(new Action(() =>
+                                {
+                                    if (seq != Volatile.Read(ref _winDSeq)) return;
+                                    Log("[WinD] Win+D 后重挂 Bottom 围栏 owner");
+                                    foreach (var w in SnapshotWindows())
+                                    {
+                                        try { w.ReseatOwnerAfterWinD(); } catch { }
+                                    }
+                                }), System.Windows.Threading.DispatcherPriority.Background);
+                            });
+                        }
+                        else if (down && vk == NativeMethods.VK_ESCAPE)
+                        {
+                            FavoritesMenu.CloseMenuFromEscape();
+                        }
+                    }
+                    catch { }
+                }
+            }
+            return NativeMethods.CallNextHookEx(_keyboardHook, nCode, wParam, lParam);
+        }
+
+        // Win+D 后围栏重挂 owner 的延迟（毫秒）：等 shell 完成显示/恢复动画再动 z 带。
+        internal const int WinDReseatDelayMs = 420;
+
         private static IntPtr MouseHookProc(int nCode, IntPtr wParam, IntPtr lParam)
         {
             if (nCode >= 0 && wParam.ToInt32() == NativeMethods.WM_LBUTTONDOWN && _mouseHook != IntPtr.Zero)
             {
-                var hs = Marshal.PtrToStructure<NativeMethods.MSLLHOOKSTRUCT>(lParam);
+                // 围栏矩形 GetWindowRect 是物理坐标；钩子 pt 在 PerMonitorV2 下是逻辑坐标，
+                // 副屏 150% 下只有物理的 2/3，直接拿去比会把围栏内点击误判成围栏外 → 误清选中。
+                NativeMethods.GetCursorPos(out var physicalPt);
                 foreach (var w in SnapshotWindows())
-                    w.ClearSelectionIfOutside(hs.pt.X, hs.pt.Y);
+                    w.ClearSelectionIfOutside(physicalPt.X, physicalPt.Y);
             }
             return NativeMethods.CallNextHookEx(_mouseHook, nCode, wParam, lParam);
         }
@@ -152,6 +254,7 @@ namespace Fangcun
                 Save(); // 把 EnsureOnScreen 可能写入/修正的 ScreenId·RelX/RelY 立即落盘，避免依赖后续拖动才持久化
 
                 InstallGlobalMouseHook();
+                InstallGlobalKeyboardHook();
                 SetupTray();
                 SetupTaskbarDrawer();
                 FavoritesMenu.Initialize();
@@ -646,6 +749,7 @@ namespace Fangcun
             try { Fangcun.Xichuang.Launcher.Shutdown(); } catch { }
             try { FavoritesMenu.Shutdown(); } catch { }
             try { UninstallGlobalMouseHook(); } catch { }
+            try { UninstallGlobalKeyboardHook(); } catch { }
             _tray?.Dispose();
             if (_ownsMutex) _mutex?.ReleaseMutex();
             _mutex?.Dispose();

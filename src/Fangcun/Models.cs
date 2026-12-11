@@ -238,7 +238,8 @@ namespace Fangcun
         public ObservableCollection<FenceItem> Items { get => _items; set { _items = value; OnPropertyChanged(); } }
     }
 
-    // 双击空白处弹出的收藏夹条目：真实文件夹路径、显示名，以及可选的自定义图标
+    // 双击空白处弹出的收藏条目：文件夹路径或 .lnk 快捷方式、显示名、可选自定义图标；
+    // 另支持 IsSeparator 占位项，用于在快收菜单里分组。
     public class FavoriteFolder : ViewModelBase
     {
         private string _path = "";
@@ -261,7 +262,25 @@ namespace Fangcun
             set { if (_name == value) return; _name = value; OnPropertyChanged(); }
         }
 
-        // 自定义图标来源（.ico/.exe/.dll）与资源索引；为空时使用文件夹默认图标。
+        // 分割线占位项：菜单里渲染成一条横线，不参与打开。旧配置无此字段时默认 false，自动兼容。
+        public bool IsSeparator { get; set; }
+
+        // 快捷方式(.lnk)解析出的真实目标，仅 .lnk 项有值，随配置持久化。
+        // Path 仍保留 .lnk 本身（带参数/工作目录/提权语义），此字段只用于取目标自身图标（无小箭头）。
+        private string? _targetPath;
+        public string? TargetPath
+        {
+            get => _targetPath;
+            set
+            {
+                if (_targetPath == value) return;
+                _targetPath = value;
+                OnPropertyChanged();
+                OnPropertyChanged(nameof(IconSource));
+            }
+        }
+
+        // 自定义图标来源（.ico/.exe/.dll）与资源索引；为空时使用目标/文件夹默认图标。
         private string? _iconPath;
         public string? IconPath
         {
@@ -288,18 +307,33 @@ namespace Fangcun
             }
         }
 
-        // 设置窗直接绑定这个计算属性；IconPath/IconIndex/Path 变化时会重新取图
+        // 设置窗直接绑定这个计算属性；IconPath/IconIndex/Path/TargetPath 变化时会重新取图。
+        // 与围栏 FenceItem 同一套顺序：自定义图标 → 目标自身图标（无快捷方式小箭头）→ 兜底路径。
         [JsonIgnore]
         public ImageSource? IconSource
         {
             get
             {
-                ImageSource? img = null;
                 if (!string.IsNullOrEmpty(_iconPath))
-                    img = IconService.GetIcon(_iconPath!, Math.Max(0, _iconIndex), small: false);
-                return img ?? IconService.GetIcon(_path, -1, small: false);
+                {
+                    var custom = IconService.GetIcon(_iconPath!, Math.Max(0, _iconIndex), small: false);
+                    if (custom != null) return custom;
+                }
+                var p = !string.IsNullOrEmpty(_targetPath)
+                        && (File.Exists(_targetPath) || Directory.Exists(_targetPath))
+                    ? _targetPath!
+                    : _path;
+                return IconService.GetIcon(p, -1, small: false);
             }
         }
+    }
+
+    // 快收唤起方式：三种“空白处双击”，区别在于是否要求按住 Ctrl / Shift
+    public enum FavoritesTriggerMode
+    {
+        DoubleClick = 0,
+        CtrlDoubleClick = 1,
+        ShiftDoubleClick = 2,
     }
 
     public class AppConfig
@@ -310,9 +344,11 @@ namespace Fangcun
         // 快收设置窗直接绑定同一份集合，拖拽/排序/增删即时生效，也不会覆盖其它入口（如“添加当前文件夹”）新增的项。
         public ObservableCollection<FavoriteFolder> FavoriteFolders { get; set; } = new();
 
-        // 是否启用“双击空白处显示收藏夹”。旧配置无此字段时默认开启。
+        // 是否启用快收。旧配置无此字段时默认开启。
         public bool FavoritesDoubleClickEnabled { get; set; } = true;
 
+        // 快收唤起方式。旧配置无此字段时默认双击空白处。
+        public FavoritesTriggerMode FavoritesTrigger { get; set; } = FavoritesTriggerMode.DoubleClick;
         // 任务栏抽屉包含哪些围栏（按加入顺序），空集合 = 抽屉里没有任何条目。
         // 首次使用默认为空——不再"至少回退到第一个围栏"，否则取消加入后条目仍然在。
         public List<string> TaskbarDrawerFenceIds { get; set; } = new();

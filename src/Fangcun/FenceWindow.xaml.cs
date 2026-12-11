@@ -49,6 +49,13 @@ namespace Fangcun
         // 心跳：reparent 态下检测桌面父窗口（Explorer 重启）失效则重挂
         private readonly DispatcherTimer _heartbeat = new() { Interval = TimeSpan.FromSeconds(3) };
 
+        // 快收唤出会激活桌面 → owner=桌面的置底围栏被连带抬起。根治：判定桌面双击时同步摘掉 owner，
+        // 菜单关闭后恢复。_favOwnerDetached 标记"当前处于快收临时摘 owner 态"，让心跳不要重挂。
+        // 兜底定时器：若菜单最终没弹出（判定后被取消）导致 Closed 不触发，到点强制恢复 owner，
+        // 防止围栏永久失去 Win+D 免疫。
+        private bool _favOwnerDetached;
+        private readonly DispatcherTimer _favOwnerFallback = new() { Interval = TimeSpan.FromMilliseconds(2500) };
+
         private IntPtr _hwnd;
         private IntPtr _desktopHost;   // 桌面 owner（SHELLDLL_DefView），设 owner 后窗口仍顶层、坐标不变
         private bool _reparented;      // = 是否已成功设 owner（Win+D 免疫）
@@ -168,6 +175,19 @@ namespace Fangcun
 
             _heartbeat.Tick += Heartbeat_Tick;
             _heartbeat.Start();
+
+            // 快收桌面双击时摘 owner、菜单关闭后恢复；兜底定时器防菜单没弹出时 owner 永久丢失。
+            _favOwnerFallback.Tick += (_, _) =>
+            {
+                _favOwnerFallback.Stop();
+                if (_favOwnerDetached)
+                {
+                    Log("快收兜底：菜单未关闭但已超时，恢复桌面 owner");
+                    RestoreOwnerAfterFavorites();
+                }
+            };
+            App.FavoritesOwnerDetach += OnFavoritesOwnerDetach;
+            App.FavoritesOwnerRestore += OnFavoritesOwnerRestore;
 
             // 拖动/缩放后重算自适应：停止操作 200ms 后再算一次，使背景随围栏所在桌面区域变化（缺陷2）
             _tintDebounce.Tick += (_, _) =>
@@ -676,6 +696,99 @@ namespace Fangcun
                 System.Threading.Thread.Sleep(80);
             }
             return IntPtr.Zero;
+        }
+
+        // 快收判定桌面双击时同步摘 owner（钩子内、桌面被激活之前）。
+        // 只处理置底 + 已挂桌面 owner 的围栏；摘除后窗口仍独立顶层、坐标/分层不变，
+        // 只是不再"属于桌面"→ 桌面激活时不会被连带抬起。心跳靠 _favOwnerDetached 跳过重挂。
+        private void OnFavoritesOwnerDetach()
+        {
+            if (_closed || _fence.LayerMode != LayerMode.Bottom || !_reparented || _hwnd == IntPtr.Zero) return;
+            try
+            {
+                NativeMethods.SetWindowLongPtr(_hwnd, NativeMethods.GWL_HWNDPARENT, IntPtr.Zero);
+                bool detached = NativeMethods.GetWindow(_hwnd, NativeMethods.GW_OWNER) == IntPtr.Zero;
+                _reparented = false;
+                _favOwnerDetached = detached;
+                if (detached)
+                {
+                    _favOwnerFallback.Stop();
+                    _favOwnerFallback.Start();
+                }
+                Log($"快收摘 owner: detached={detached}（桌面激活期间不浮起）");
+            }
+            catch (Exception ex) { Log($"快收摘 owner 异常: {ex.Message}"); }
+        }
+
+        // Win+D 恢复窗口后，系统会把 owner=桌面的置底围栏连带抬到普通窗口之上（浮起）。
+        // 根治：在同一个同步调用栈里【先摘 owner、再立刻重挂回桌面】——重挂会重置 owned 窗口
+        // 的 z 带到桌面层，且不产生可见中间态（无消息泵介入）。绝不主动 SetWindowPos 压 z 序：
+        // 那是"事后沉底"，会闪且牵连同层的快收菜单（已多次验证失败）。
+        internal void ReseatOwnerAfterWinD()
+        {
+            if (_closed || _hwnd == IntPtr.Zero || _fence.LayerMode != LayerMode.Bottom) return;
+            // 快收正在摘 owner 期间不要插手，避免和快收的 detach/restore 打架。
+            if (_favOwnerDetached) return;
+            try
+            {
+                // 诊断：记录浮起时围栏上方相邻窗口 + topmost 位，确认到底在哪个 z 带。
+                // 上一版只重挂 owner（owned=True）却仍浮起，说明根因是 z 序/带，不是 owner。
+                IntPtr prev = NativeMethods.GetWindow(_hwnd, NativeMethods.GW_HWNDPREV);
+                string prevInfo = prev == IntPtr.Zero ? "顶" : $"{ClassName(prev)}:{WindowTitle(prev)}";
+                int exBefore = NativeMethods.GetWindowLong(_hwnd, NativeMethods.GWLP_EXSTYLE);
+                bool topmost = (exBefore & NativeMethods.WS_EX_TOPMOST) != 0;
+
+                // 1) 保持桌面 owner（Win+D 免疫的前提）——幂等重挂，同栈完成。
+                IntPtr def = FindDefView();
+                if (def != IntPtr.Zero)
+                    NativeMethods.SetWindowLongPtr(_hwnd, NativeMethods.GWL_HWNDPARENT, def);
+
+                // 2) 真正修浮起：先退出 topmost 带（HWND_BOTTOM 只在当前带内有效，
+                //    若围栏被抬进 topmost 带则单纯沉底无效），再沉到普通窗口带最底。
+                //    这与启动还原 ApplyLayerMode(Bottom) 用的是同一套已验证动作。
+                uint swp = NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE;
+                NativeMethods.SetWindowPos(_hwnd, NativeMethods.HWND_NOTOPMOST, 0, 0, 0, 0, swp);
+                SendToBack();
+
+                IntPtr prevAfter = NativeMethods.GetWindow(_hwnd, NativeMethods.GW_HWNDPREV);
+                string prevAfterInfo = prevAfter == IntPtr.Zero ? "顶" : $"{ClassName(prevAfter)}:{WindowTitle(prevAfter)}";
+                Log($"[WinD] 沉底 topmost={topmost} 上方[{prevInfo}]→[{prevAfterInfo}] at({_fence.X},{_fence.Y})");
+            }
+            catch (Exception ex) { Log($"[WinD] 沉底异常: {ex.Message}"); }
+        }
+
+        private static string WindowTitle(IntPtr h)
+        {
+            try
+            {
+                var sb = new System.Text.StringBuilder(128);
+                NativeMethods.GetWindowText(h, sb, sb.Capacity);
+                return sb.ToString();
+            }
+            catch { return ""; }
+        }
+
+        // 快收菜单关闭后恢复桌面 owner（重新获得 Win+D 免疫）。置顶/窗口模式或本就没摘的不动。
+        private void OnFavoritesOwnerRestore()
+        {
+            if (!_favOwnerDetached) return;
+            RestoreOwnerAfterFavorites();
+        }
+
+        private void RestoreOwnerAfterFavorites()
+        {
+            _favOwnerFallback.Stop();
+            if (!_favOwnerDetached) return;
+            _favOwnerDetached = false;
+            if (_closed || _hwnd == IntPtr.Zero) return;
+            try
+            {
+                // 恢复桌面 owner：若期间模式被切走（置顶/窗口）就不重挂，交给 ApplyLayerMode 管
+                if (_fence.LayerMode != LayerMode.Bottom) { Log("快收恢复：模式已非置底，不重挂 owner"); return; }
+                ReparentToDesktop();
+                Log($"快收恢复 owner: owned={_reparented}");
+            }
+            catch (Exception ex) { Log($"快收恢复 owner 异常: {ex.Message}"); }
         }
 
         private void Heartbeat_Tick(object? sender, EventArgs e)
@@ -1802,6 +1915,9 @@ namespace Fangcun
         public new void Close()
         {
             _heartbeat.Stop();
+            _favOwnerFallback.Stop();
+            App.FavoritesOwnerDetach -= OnFavoritesOwnerDetach;
+            App.FavoritesOwnerRestore -= OnFavoritesOwnerRestore;
             _closed = true;
             _fence.Style.PropertyChanged -= Style_PropertyChanged;
             SystemEvents.UserPreferenceChanged -= OnUserPrefChanged;
