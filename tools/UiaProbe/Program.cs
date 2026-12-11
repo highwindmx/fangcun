@@ -12,6 +12,30 @@ if (args.Length >= 1 && args[0] == "--dpi-aware")
     Console.WriteLine($"[DPI] SetProcessDpiAwarenessContext(PMv2) => {ok}");
 }
 
+if (args.Length >= 2 && args[0] == "--proc-dpi")
+{
+    ProcDpi.Run(args[1]);
+    return;
+}
+
+if (args.Length >= 1 && args[0] == "--blank-old")
+{
+    ExplorerBlankCheck.Run(args[1..], oldLogic: true);
+    return;
+}
+
+if (args.Length >= 1 && args[0] == "--blank")
+{
+    ExplorerBlankCheck.Run(args[1..]);
+    return;
+}
+
+if (args.Length >= 1 && args[0] == "--explorer")
+{
+    ExplorerDump.Run();
+    return;
+}
+
 if (args.Length >= 1 && args[0] == "--monitors")
 {
     Native.DumpMonitors();

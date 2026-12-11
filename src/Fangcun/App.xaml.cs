@@ -227,6 +227,16 @@ namespace Fangcun
             // 必须用显式退出，否则 OnLastWindowClose 会在启动后立即关闭进程。
             ShutdownMode = ShutdownMode.OnExplicitShutdown;
 
+            // 【DPI】WinForms 控件（快收菜单 ContextMenuStrip、托盘菜单）也要按每屏 DPI 缩放。
+            // 必须在创建任何 WinForms 控件之前调用；manifest 已声明 PerMonitorV2，此处是让
+            // WinForms 内部缩放逻辑也进入 PerMonitorV2 模式（失败无副作用，仅记录）。
+            try
+            {
+                bool ok = System.Windows.Forms.Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
+                Log($"[DPI] WinForms SetHighDpiMode(PerMonitorV2) => {ok}");
+            }
+            catch (Exception ex) { Log($"[DPI] SetHighDpiMode 异常：{ex.Message}"); }
+
             // 单实例守卫：反复双击 exe 会启动多个进程，每个进程都加载并叠加显示全部围栏，
             // 表现为“不停产生新围栏”。已有实例在运行时，新进程直接退出，不再重复创建窗口/污染 config。
             _mutex = new Mutex(true, "FangcunApp_SingleInstance", out bool createdNew);

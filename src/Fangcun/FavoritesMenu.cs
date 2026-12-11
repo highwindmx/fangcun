@@ -203,8 +203,15 @@ namespace Fangcun
         internal static void ResetPendingState() => ResetDoubleClick();
 
         // 第一次/第二次左键按下：维护双击状态。
-        // 关键改动：识别到第二次按下的瞬间就开始后台空白判定——此时系统还没处理“双击打开文件夹”，
+        // 关键改动：识别到第二次按下的瞬间就开始同步空白判定——此时系统还没处理“双击打开文件夹”，
         // 判定看到的是用户真正点中的东西，而不是已经切换到新目录后的界面。
+        //
+        // 【坐标源铁律（2026-12-11 定稿）】只认低级钩子给的 pt。
+        // WH_MOUSE_LL 的 pt 永远是原始物理像素（与 UIA / GetWindowRect / SetWindowPos 同系），
+        // 而 GetCursorPos 会随进程 DPI 感知模式被虚拟化：进程若是「系统 DPI 感知(144)」，
+        // 96 DPI 副屏上的 GetCursorPos 恰好是钩子 pt 的 1.5 倍，且能算出屏外的点（实测 (-817,963)→(-1225,1445)）。
+        // 历史上把 GetCursorPos 当“物理坐标”、钩子 pt 当“逻辑坐标”是反的，导致每次修都在错误坐标系上打补丁。
+        // 现在 app.manifest 已声明 PerMonitorV2，两套坐标合一，但代码仍只用钩子 pt —— 单一来源，永不再混用。
         private static void HandleLeftDown(NativeMethods.POINT pt)
         {
             if (!ModifiersMatch(App.Config.FavoritesTrigger))
@@ -236,17 +243,13 @@ namespace Fangcun
 
                 // 二次按下这一刻同步判定：此时系统还没处理“双击打开/选中”，
                 // FromPoint 看到的是用户真正点中的东西。放到后台线程就会看到“事后”界面。
-                // 【DPI 铁律】钩子 pt 在 PerMonitorV2 下是逻辑坐标，150% 副屏只有物理的 2/3；
-                // WindowFromPoint / GetWindowRect / UIA FromPoint 全要物理坐标。用逻辑坐标判定时，
-                // 判定点朝原点(右上)偏移，点在窗口左下方桌面会被误判到窗口上 → 快收弹不出来。
-                NativeMethods.GetCursorPos(out var cursorPt);
-                _doublePhysicalPoint = cursorPt;   // 菜单定位/命中/判定统一用物理像素
-                var probe = ProbeUnderlying(cursorPt);
+                _doublePhysicalPoint = pt;   // 唯一的物理坐标源
+                var probe = ProbeUnderlying(pt);
                 int seq = Interlocked.Increment(ref _checkSeq);
-                App.Log($"[快收] 二次按下 seq={seq} at=({pt.X},{pt.Y}) cursor=({cursorPt.X},{cursorPt.Y}) probe={(probe == null ? "无" : probe.Class + "/" + probe.Title)} fence={App.IsPointOverVisibleFence(cursorPt.X, cursorPt.Y)}");
+                App.Log($"[快收] 二次按下 seq={seq} pt=({pt.X},{pt.Y}) probe={(probe == null ? "无" : probe.Class + "/" + probe.Title)} fence={App.IsPointOverVisibleFence(pt.X, pt.Y)}{CursorSanity(pt)}");
                 if (probe == null) { _pendingTarget = null; return; }
 
-                MenuTarget? target = EvaluateMenuTarget(cursorPt, probe);
+                MenuTarget? target = EvaluateMenuTarget(pt, probe);
                 _pendingTarget = target;
                 App.Log($"[快收] 判定结果 seq={seq} kind={target?.Kind ?? "无"}");
                 // 桌面双击：必须【现在】（钩子内、消息送达桌面之前）同步摘掉 Bottom 围栏的桌面 owner。
@@ -268,6 +271,20 @@ namespace Fangcun
             _lastDownPoint = pt;
         }
 
+        // 坐标源巡检：钩子 pt（物理）与 GetCursorPos 不一致，说明进程 DPI 感知不是 PerMonitorV2
+        // （app.manifest 丢声明或被覆盖）。这条日志是“坐标系混用”复发的唯一可靠报警。
+        private static string CursorSanity(NativeMethods.POINT hookPt)
+        {
+            try
+            {
+                if (!NativeMethods.GetCursorPos(out var cur)) return "";
+                int dx = cur.X - hookPt.X, dy = cur.Y - hookPt.Y;
+                if (Math.Abs(dx) <= 2 && Math.Abs(dy) <= 2) return "";
+                return $" !!!坐标源不一致 hook=({hookPt.X},{hookPt.Y}) cursor=({cur.X},{cur.Y}) —— 检查 DPI 感知(应 PerMonitorV2)";
+            }
+            catch { return ""; }
+        }
+
         // 菜单打开期间的点击：
         // 1) 点在菜单上 → 交给菜单自己处理，并清掉双击候选；
         // 2) 点在菜单外 → 同步脱离菜单态并关闭菜单，但【不】把这一击记成下一次双击的第一击。
@@ -278,10 +295,8 @@ namespace Fangcun
         private static void HandleClickWhileMenuOpen(NativeMethods.POINT pt)
         {
             var menu = _menu;
-            // 菜单窗口矩形是物理像素，钩子 pt 是逻辑像素；150% 副屏下用 pt 判定会把
-            // “点在菜单项上”误判成菜单外 → 菜单被关掉、点击丢失。统一用物理光标位置。
-            NativeMethods.GetCursorPos(out var physicalPt);
-            if (IsPointInOpenMenu(physicalPt))
+            // 钩子 pt 已是物理像素（与菜单 GetWindowRect 同坐标系），直接用，不再二次取源。
+            if (IsPointInOpenMenu(pt))
             {
                 ResetDoubleClick();
                 return;
@@ -567,6 +582,18 @@ namespace Fangcun
         // 图标(LISTITEM 34)、图标文字、按钮等一律判非空白 —— 宁可漏弹快收，也不误吞双击。
         private static bool IsMsaaDesktopBlank(NativeMethods.POINT pt)
         {
+            int role = MsaaRoleAt(pt);
+            if (role < 0) return false;   // 取不到就不弹，避免误吞双击
+            bool blank = role == NativeMethods.ROLE_SYSTEM_LIST
+                      || role == NativeMethods.ROLE_SYSTEM_CLIENT;
+            App.Log($"[快收] MSAA role={role} blank={blank} at=({pt.X},{pt.Y})");
+            return blank;
+        }
+
+        // 系统命中测试给出的 MSAA 角色（AccessibleObjectFromPoint，只读、不跨进程传结构体）。
+        // 取不到返回 -1。桌面与资源管理器空白判定共用。
+        private static int MsaaRoleAt(NativeMethods.POINT pt)
+        {
             IntPtr pacc = IntPtr.Zero;
             try
             {
@@ -574,7 +601,7 @@ namespace Fangcun
                 if (hr != 0 || pacc == IntPtr.Zero)
                 {
                     App.Log($"[快收] MSAA 取对象失败 hr=0x{hr:X} at=({pt.X},{pt.Y})");
-                    return false;   // 判不了就不弹，避免误吞双击
+                    return -1;
                 }
                 var vtbl = Marshal.ReadIntPtr(pacc);
                 var getRole = Marshal.GetDelegateForFunctionPointer<NativeMethods.GetAccRoleFn>(
@@ -583,18 +610,14 @@ namespace Fangcun
                 if (rhr != 0)
                 {
                     App.Log($"[快收] MSAA 取角色失败 hr=0x{rhr:X}");
-                    return false;
+                    return -1;
                 }
-                int role = (int)roleVar.llVal;
-                bool blank = role == NativeMethods.ROLE_SYSTEM_LIST
-                          || role == NativeMethods.ROLE_SYSTEM_CLIENT;
-                App.Log($"[快收] MSAA role={role} blank={blank} at=({pt.X},{pt.Y})");
-                return blank;
+                return (int)roleVar.llVal;
             }
             catch (Exception ex)
             {
                 App.Log($"[快收] MSAA 判定异常：{ex.Message}");
-                return false;
+                return -1;
             }
             finally
             {
@@ -618,6 +641,15 @@ namespace Fangcun
         //   - 只要祖先链进入文件列表（List/DataGrid/DirectUIHWND/UIItemsView）且没有命中项 → 是空白。
         // 原实现只认 List/DataGrid，并且遇到 Group 就提前判成“非空白”，
         // 导致列表右侧/分组视图里的真正空白处反而弹不出来。Group 现在不再拦截。
+        //
+        // 【Win11 顶部 chrome 误判根因（2026-12-11 实测）】
+        // 曾经为兼容“Win11 24H2 文件区换成 WinUI 容器”把类名含 DesktopChildSiteBridge 的祖先也算文件区，
+        // 结果地址栏/命令栏/标签栏被一起放行：它们正是宿主在 Microsoft.UI.Content.DesktopChildSiteBridge 里，
+        // 而 UIA 对这块只暴露一个【裸 Pane】（内部 ToolBar/Edit 一个都不出现），
+        // 于是“没命中任何排除控件 + inFileView=true” → 地址栏、菜单栏双击也弹快收。
+        // probe 实测：命令栏(-700,380..460) → Pane#DesktopChildSiteBridge；文件区(-900,800) → List#UIItemsView。
+        // 修正：bridge 本身【不再】算文件区，只认真正的视图容器（List/DataGrid/Table 或 UIItemsView 等自身类名）；
+        // bridge 内若确实拿不到明细，用 MSAA 命中角色兜底（文件区空白=LIST(33)，chrome=CLIENT(10)）。
         private static bool IsExplorerBlank(NativeMethods.POINT pt)
         {
             try
@@ -625,6 +657,7 @@ namespace Fangcun
                 var el = AutomationElement.FromPoint(new System.Windows.Point(pt.X, pt.Y));
                 var walker = TreeWalker.ControlViewWalker;
                 bool inFileView = false;
+                bool sawWinUiBridge = false;
                 var chainLog = new List<string>();
                 for (int depth = 0; el != null && depth < 16; depth++)
                 {
@@ -649,14 +682,16 @@ namespace Fangcun
                     try
                     {
                         string cls = el.Current.ClassName ?? "";
+                        // 只认视图容器【自身】的类名。DirectUIHWND/DUIViewWnd 是 Win10 老结构，
+                        // UIItemsView/DUIListView 是 Win11 文件区；bridge 单独标记，不当作文件区。
                         if (cls.Contains("DirectUIHWND", StringComparison.OrdinalIgnoreCase)
                             || cls.Contains("DUIViewWnd", StringComparison.OrdinalIgnoreCase)
                             || cls.Contains("UIItemsView", StringComparison.OrdinalIgnoreCase)
-                            // Win11 24H2+ 文件区换成 WinUI 容器；旧类名一个都不在祖先链里，
-                            // 导致真空白被判“不在文件区”。这些容器按文件区处理。
-                            || cls.Contains("DesktopChildSiteBridge", StringComparison.OrdinalIgnoreCase)
+                            || cls.Contains("DUIListView", StringComparison.OrdinalIgnoreCase)
                             || cls.Contains("ItemsView", StringComparison.OrdinalIgnoreCase))
                             inFileView = true;
+                        else if (cls.Contains("DesktopChildSiteBridge", StringComparison.OrdinalIgnoreCase))
+                            sawWinUiBridge = true;
                     }
                     catch { }
 
@@ -664,6 +699,16 @@ namespace Fangcun
                     if (parent == null || parent == el) break;
                     el = parent;
                 }
+
+                // WinUI 岛屿兜底：bridge 内偶尔拿不到明细（只有裸 Pane）。
+                // 此时让 MSAA 命中角色做最终裁判——真正文件区空白给 LIST(33)，命令栏/地址栏给 CLIENT(10)。
+                if (!inFileView && sawWinUiBridge)
+                {
+                    int role = MsaaRoleAt(pt);
+                    inFileView = role == NativeMethods.ROLE_SYSTEM_LIST;
+                    App.Log($"[快收] 资源管理器 bridge 兜底 role={role} inFileView={inFileView} at=({pt.X},{pt.Y}) 链={string.Join(">", chainLog)}");
+                }
+
                 if (!inFileView)
                     App.Log($"[快收] 资源管理器不在文件区 at=({pt.X},{pt.Y}) 链={string.Join(">", chainLog)}");
                 return inFileView;   // 在文件区里且全程没命中任何条目/控件 = 空白
@@ -972,7 +1017,9 @@ namespace Fangcun
         }
 
         // 把已显示的菜单左上角钉到鼠标双击的物理像素点，并限制在该点所在屏工作区内。
-        // Screen.FromPoint / GetWindowRect / SetWindowPos 全部走物理像素，跨 DPI 一致。
+        // 工作区来源 = Win32 MonitorFromPoint/GetMonitorInfo（物理像素），**不用** WinForms Screen：
+        // Screen 的矩形随进程 DPI 感知模式变化（曾实测副屏被 ×1.5 报成 2880x1548），
+        // 与 SetWindowPos 的物理像素不同系，正是“菜单跑到左下方”的元凶之一。
         //
         // 关键：ContextMenuStrip 在 Show() 返回后，还会在自己的布局/可见性消息里
         // 二次定位（图标异步加载导致尺寸变化尤甚），把立即钉的位置覆盖回 DPI 换算值。
@@ -990,7 +1037,19 @@ namespace Fangcun
                 int w = r.Right - r.Left, ht = r.Bottom - r.Top;
                 if (w <= 0 || ht <= 0) return;
 
-                var wa = WinForms.Screen.FromPoint(new Drawing.Point(pt.X, pt.Y)).WorkingArea;
+                // 该点所在屏的工作区（物理像素）。取不到则退化为整块虚拟屏，仍不夹到屏外。
+                bool hasArea = NativeMethods.TryGetWorkArea(pt, out var wa);
+                if (!hasArea)
+                {
+                    wa = new NativeMethods.RECT
+                    {
+                        Left = NativeMethods.GetSystemMetrics(NativeMethods.SM_XVIRTUALSCREEN),
+                        Top = NativeMethods.GetSystemMetrics(NativeMethods.SM_YVIRTUALSCREEN),
+                        Right = NativeMethods.GetSystemMetrics(NativeMethods.SM_XVIRTUALSCREEN) + NativeMethods.GetSystemMetrics(NativeMethods.SM_CXVIRTUALSCREEN),
+                        Bottom = NativeMethods.GetSystemMetrics(NativeMethods.SM_YVIRTUALSCREEN) + NativeMethods.GetSystemMetrics(NativeMethods.SM_CYVIRTUALSCREEN)
+                    };
+                }
+
                 int x = pt.X, y = pt.Y;
                 // 靠近右边/下边时翻到点的另一侧，行为与系统右键菜单一致；再夹进工作区防溢出。
                 if (x + w > wa.Right) x = pt.X - w;
@@ -998,7 +1057,7 @@ namespace Fangcun
                 x = Math.Max(wa.Left, Math.Min(x, wa.Right - w));
                 y = Math.Max(wa.Top, Math.Min(y, wa.Bottom - ht));
 
-                App.Log($"[快收] 菜单定位 点=({pt.X},{pt.Y}) 目标=({x},{y}) 屏={wa} 尺寸={w}x{ht}");
+                App.Log($"[快收] 菜单定位 点=({pt.X},{pt.Y}) 目标=({x},{y}) 工作区=({wa.Left},{wa.Top},{wa.Right},{wa.Bottom}) 尺寸={w}x{ht} 菜单DPI={NativeMethods.GetDpiForWindow(h)}");
                 PinMenu(h, x, y, "即时");
 
                 var app = System.Windows.Application.Current;

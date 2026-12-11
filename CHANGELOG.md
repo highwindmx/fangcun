@@ -20,6 +20,8 @@
 -   **快收唤出后置底围栏浮到应用窗口之上**：桌面双击时同步摘除围栏的桌面 owner，菜单关闭后恢复，避免桌面被激活时连带抬起围栏
 -   **Win+D 显示桌面再恢复后围栏浮起**：新增全局键盘钩子检测 Win+D，恢复后先退出 topmost 带再沉底，回到桌面之上、应用窗口之下
 -   **双击桌面图标不打开、反被当成空白弹出快收菜单**：UI Automation 对桌面 `SysListView32` 的 `FromPoint` 与 `BoundingRectangle` 均不可靠（有时只返回列表容器，矩形还会偶发 1.5 倍异常值），桌面空白判定改用 MSAA `AccessibleObjectFromPoint` 白名单——只有列表/客户区算空白，图标及其文字一律不拦
+-   **在资源管理器地址栏、命令栏（菜单栏）双击也弹快收**：Win11 的顶部 chrome（标签栏/命令栏/地址栏）与文件区同处 `Microsoft.UI.Content.DesktopChildSiteBridge` 宿主，而 UIA 对这块只暴露一个裸 `Pane`（内部 ToolBar/Edit 全不出现），旧判定把 bridge 本身当成文件区 → 命中链里既无条目也无排除控件，被误判为“文件区空白”。现改为只认真正的视图容器（`List`/`DataGrid`/`Table` 或 `UIItemsView`/`DUIListView`/`DirectUIHWND` 等自身类名），bridge 单独标记并用 MSAA 命中角色兜底（文件区空白 = LIST 33，chrome = CLIENT 10），限定只在文件区空白处唤出
+-   **副屏快收菜单跑到鼠标左下方、副屏桌面只在窗口右侧/下方能唤起（反复出现）**：根因不是换算公式，而是**进程 DPI 感知模式不对**。`app.manifest` 只有 `assemblyIdentity`、没有 `dpiAwareness`，WPF 退化为「系统 DPI 感知」——进程按主屏 144 缩放，96 DPI 副屏的坐标被系统 ×1.5 虚拟化。实测同一光标：低级鼠标钩子给物理像素 `(-817,963)`（落在桌面图标列表上），`GetCursorPos` 给虚拟像素 `(-1225,1445)`（已是屏外无窗口的点），二者恰好 1.5 倍；WinForms `Screen` 也把副屏报成 2880×1548。两套坐标系混用 → 菜单按虚拟坐标钉在被 ×1.5 的点上（左下方），判定又在另一套坐标里找窗口（错位一格就判成“非空白”）。修复：manifest 显式声明 `PerMonitorV2`（+ 旧系统 `true/pm` 兜底、supportedOS），全进程统一物理像素；快收判定与菜单定位一律只用钩子 pt（唯一物理源，删掉 `GetCursorPos` 参与判定），工作区改用 Win32 `MonitorFromPoint`/`GetMonitorInfo` 不再依赖 WinForms 换算；另加启动日志 `[DPI] WinForms SetHighDpiMode` 与每个双击的「坐标源不一致」巡检告警，复发可一眼定位
 
 ## [1.0.7] - 2026-12-10
 

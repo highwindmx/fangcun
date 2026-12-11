@@ -13,6 +13,11 @@
     <Product>方寸 · 栖窗</Product>
     <Description>方寸桌面图标围栏 + 栖窗窗口归集</Description>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <!-- WFO0003：分析器建议把 dpiAwareness 从 manifest 挪到 SetHighDpiMode。
+         本项目是 WPF 宿主 + WinForms 托盘/菜单的混合体，进程级感知只能靠 manifest 生效
+         （WPF 在建首个 HWND 时按 manifest 设置，SetHighDpiMode 此时已无法更改进程感知），
+         故保留 manifest 声明，同时仍在 OnStartup 调 SetHighDpiMode 让 WinForms 内部缩放生效。 -->
+    <NoWarn>$(NoWarn);WFO0003</NoWarn>
     <RootNamespace>Fangcun</RootNamespace>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>Assets\fangcun.ico</ApplicationIcon>

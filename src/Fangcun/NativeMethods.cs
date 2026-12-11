@@ -214,6 +214,11 @@ namespace Fangcun
         public const uint GA_ROOT = 2;
         public const int SM_CXDOUBLECLK = 36;
         public const int SM_CYDOUBLECLK = 37;
+        // 虚拟屏（多屏合围）矩形，仅作工作区取不到时的兜底
+        public const int SM_XVIRTUALSCREEN = 76;
+        public const int SM_YVIRTUALSCREEN = 77;
+        public const int SM_CXVIRTUALSCREEN = 78;
+        public const int SM_CYVIRTUALSCREEN = 79;
         public const int VK_SHIFT = 0x10;
         public const int VK_CONTROL = 0x11;
         public const int VK_MENU = 0x12;
@@ -240,6 +245,41 @@ namespace Fangcun
         // 鼠标真实物理位置（DPI 感知进程返回物理像素），用于与低级钩子 pt 交叉验证坐标是否被虚拟化
         [DllImport("user32.dll")]
         public static extern bool GetCursorPos(out POINT lpPoint);
+
+        // 显示器几何：PerMonitorV2 下全部是物理像素，与钩子 pt / UIA / SetWindowPos 同坐标系。
+        // 菜单定位不再用 WinForms Screen（其换算依赖进程 DPI 感知模式，历史上被虚拟化过）。
+        public const uint MONITOR_DEFAULTTONEAREST = 2;
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct MONITORINFO
+        {
+            public int cbSize;
+            public RECT rcMonitor;
+            public RECT rcWork;
+            public uint dwFlags;
+        }
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr MonitorFromPoint(POINT pt, uint dwFlags);
+
+        [DllImport("user32.dll", EntryPoint = "GetMonitorInfoW")]
+        public static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO lpmi);
+
+        // 取某物理点所在显示器的工作区（物理像素）。失败时返回 false，调用方自行降级。
+        public static bool TryGetWorkArea(POINT pt, out RECT work)
+        {
+            work = default;
+            try
+            {
+                IntPtr mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+                if (mon == IntPtr.Zero) return false;
+                var mi = new MONITORINFO { cbSize = Marshal.SizeOf<MONITORINFO>() };
+                if (!GetMonitorInfo(mon, ref mi)) return false;
+                work = mi.rcWork;
+                return true;
+            }
+            catch { return false; }
+        }
         public const int WM_NCLBUTTONDOWN = 0x00A1;
         public const int WM_NCLBUTTONUP = 0x00A2;
         public const int WM_NCLBUTTONDBLCLK = 0x00A3;
