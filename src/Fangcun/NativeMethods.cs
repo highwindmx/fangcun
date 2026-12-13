@@ -101,6 +101,9 @@ namespace Fangcun
 
         [DllImport("user32.dll")]
         public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool DestroyWindow(IntPtr hWnd);
         public const int SW_SHOW = 5;
         public const int SW_HIDE = 0;
 
@@ -167,6 +170,8 @@ namespace Fangcun
         // 右键命中判定：WM_NCHITTEST 对标题栏返回 HTCAPTION 会让右键被系统吞掉（只弹系统菜单），
         // 需要判断右键是否被按下——按下则返回 HTCLIENT，让 WPF 弹自己的 ContextMenu。
         public const int VK_RBUTTON = 0x02;
+        // 左键物理状态：交互看门狗用它判断"键已松开却还挂着拖动/捕获"的粘滞态
+        public const int VK_LBUTTON = 0x01;
         [DllImport("user32.dll")]
         public static extern short GetAsyncKeyState(int vKey);
 
@@ -206,6 +211,7 @@ namespace Fangcun
         public const int WM_LBUTTONDOWN = 0x0201;
         public const int WM_LBUTTONUP = 0x0202;
         public const int WM_RBUTTONDOWN = 0x0204;
+        public const int WM_MBUTTONDOWN = 0x0207;
         // 全局低级鼠标钩子：监听全部线程的左键按下，用于“点击围栏外任意处即取消选中”
         public const int WH_MOUSE_LL = 14;
         public const int WM_MOUSEMOVE = 0x0200;
@@ -332,6 +338,13 @@ namespace Fangcun
 
         [DllImport("user32.dll", SetLastError = true)]
         public static extern bool UpdateLayeredWindow(IntPtr hwnd, IntPtr hdcDst, ref POINT pptDst,
+            ref SIZE psize, IntPtr hdcSrc, ref POINT pptSrc, uint crKey, ref BLENDFUNCTION pblend, uint dwFlags);
+
+        // 只推位图/改尺寸、不动窗口位置：pptDst 传 NULL。
+        // 分层【子窗】必须用这个：给 pptDst 传具体点会让系统把子窗挪到父窗口(0,0)，
+        // 表现为所有围栏叠在桌面左上角、拖动/缩放下一刻又跳回去。
+        [DllImport("user32.dll", EntryPoint = "UpdateLayeredWindow", SetLastError = true)]
+        public static extern bool UpdateLayeredWindowKeepPos(IntPtr hwnd, IntPtr hdcDst, IntPtr pptDst,
             ref SIZE psize, IntPtr hdcSrc, ref POINT pptSrc, uint crKey, ref BLENDFUNCTION pblend, uint dwFlags);
 
         [DllImport("user32.dll")]

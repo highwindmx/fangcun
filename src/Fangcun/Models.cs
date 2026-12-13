@@ -178,6 +178,13 @@ namespace Fangcun
         public bool UseWallpaperTint { get => _useWallpaperTint; set { _useWallpaperTint = value; OnPropertyChanged(); } }
     }
 
+    // 一块屏上的相对位置（DIP，相对该屏工作区左上角）
+    public sealed class FencePlacement
+    {
+        public double X { get; set; }
+        public double Y { get; set; }
+    }
+
     public class Fence : ViewModelBase
     {
         public string Id { get; set; } = Guid.NewGuid().ToString();
@@ -194,12 +201,24 @@ namespace Fangcun
         private double _width = 240;
         public double Width { get => _width; set { _width = value; OnPropertyChanged(); } }
 
-        private double _height = 320;
-        public double Height { get => _height; set { _height = value; OnPropertyChanged(); } }
+        // 展开态高度（DIP），高度的唯一权威。折叠只把窗口缩到 40，不动这个值。
+        private double _expandedHeight = 320;
+        public double ExpandedHeight { get => _expandedHeight; set { _expandedHeight = value; OnPropertyChanged(); } }
 
-        // 折叠前高度：折叠只是把窗口临时缩到 40，不能覆盖用户设定的 Height。
-        // 单独存一份，重启后展开才回得到原来的高度（旧配置缺此字段 = 0，按默认 320 处理）。
-        public double NormalHeight { get; set; }
+        // 运行时高度：折叠 = 40，展开 = ExpandedHeight。不落盘，避免与 ExpandedHeight 形成第二个真相源。
+        [JsonIgnore]
+        public double Height
+        {
+            get => _collapsed ? 40 : _expandedHeight;
+            set { if (!_collapsed) ExpandedHeight = value; }
+        }
+
+        // 旧配置字段：仅供启动迁移读取（Height / NormalHeight 两份高度曾互相打架），迁移后置空、不再写出。
+        [JsonPropertyName("Height"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public double? LegacyHeight { get; set; }
+
+        [JsonPropertyName("NormalHeight"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public double? LegacyNormalHeight { get; set; }
 
         private bool _collapsed;
         public bool Collapsed { get => _collapsed; set { _collapsed = value; OnPropertyChanged(); } }
@@ -218,18 +237,21 @@ namespace Fangcun
         // 监视模式：后缀筛选（如 "txt" / "*.txt;*.png" / 留空=全部），分号或逗号分隔，忽略大小写与前后空白
         public string WatchFilter { get; set; } = "";
 
-        // 跨显示器记忆：所属显示器稳定标识(DeviceName, 如 \\.\DISPLAY2) + 相对该显示器工作区左上角的偏移。
-        // 与绝对坐标 X/Y 解耦——副屏拔掉时不覆盖记忆，插回时据此还原；旧 config 无此字段则留空，等同无记忆。
-        public string? ScreenId { get; set; }
-        public double RelX { get; set; }
-        public double RelY { get; set; }
+        // 每屏位置记忆：键 = Screen.DeviceName（如 \\.\DISPLAY2），值 = 相对该屏工作区左上角的 DIP 偏移。
+        // 一块屏一份、互不覆盖：围栏拖到哪块屏就记哪块，拖回去仍是原位置；三块以上的屏也能各记一份。
+        public Dictionary<string, FencePlacement> Placements { get; set; } = new();
 
-        // 兜底位置记忆：主记忆那块屏不在场时（副屏拔掉），围栏停放在当前屏（通常主屏）的位置。
-        // 两套记忆并存、互不覆盖：插回副屏回主记忆，再拔掉又回到这个兜底位置。
-        // 旧 config 无此字段则留空，启动时按绝对坐标/主屏级联兜底，并把落点补记到这里。
-        public string? FallbackScreenId { get; set; }
-        public double FallbackRelX { get; set; }
-        public double FallbackRelY { get; set; }
+        // 归属屏：用户最后一次把围栏放在哪块屏。该屏不在场时只借用别的屏显示，绝不改写它，
+        // 所以副屏拔掉→插回能回原位。空 = 尚未记录（启动时按 X/Y 所在屏补记）。
+        public string? HomeScreenId { get; set; }
+
+        // 旧版「主记忆 + 兜底记忆」两套槽位：仅供迁移读取，迁移后置空、不再写出。
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? ScreenId { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public double? RelX { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public double? RelY { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? FallbackScreenId { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public double? FallbackRelX { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public double? FallbackRelY { get; set; }
 
         private FenceStyle _style = new();
         public FenceStyle Style { get => _style; set { _style = value; OnPropertyChanged(); } }
@@ -356,6 +378,11 @@ namespace Fangcun
         // 任务栏图标是否显示（托盘「显示/隐藏任务栏抽屉」）。默认关闭：
         // 只有用户主动给某个围栏勾上「加入抽屉」时才自动打开，避免首启就挂一个空图标。
         public bool TaskbarDrawerEnabled { get; set; }
+
+        // Bottom 围栏使用自绘分层桌面子窗（FenceSurface），摆脱 owner 重挂与键盘钩子。
+        // 默认开启：Bottom 围栏走分层方案；Top/Window 模式仍用原 FenceWindow。
+        // 若要临时回退到旧的 Bottom 实现，可在 config.json 里显式设为 false。
+        public bool UseLayeredBottomFence { get; set; } = true;
 
         // 旧版单值抽屉源，仅供读取老配置时迁移一次；迁移后置空，防止"取消全部加入"后被复活。
         public string? TaskbarDrawerFenceId { get; set; }

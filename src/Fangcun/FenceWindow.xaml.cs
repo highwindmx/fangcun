@@ -99,14 +99,10 @@ namespace Fangcun
             Top = _fence.Y;
             Width = _fence.Width;
 
-            // 折叠前高度单独持久化（NormalHeight）：折叠只把窗口缩到 40，不覆盖用户设定的高度。
-            // 旧配置没有 NormalHeight，或 Height 被折叠态污染成 40 时，退回默认 320。
-            _normalHeight = _fence.Collapsed
-                ? (_fence.NormalHeight > 80 ? _fence.NormalHeight : 320)
-                : (_fence.Height > 80 ? _fence.Height : 320);
-            _fence.NormalHeight = _normalHeight;
+            // 高度只有一个真相源 ExpandedHeight：折叠只把窗口缩到 40，绝不改动它。
+            _normalHeight = _fence.ExpandedHeight > 80 ? _fence.ExpandedHeight : 320;
+            _fence.ExpandedHeight = _normalHeight;
             Height = _fence.Collapsed ? 40 : _normalHeight;
-            if (!_fence.Collapsed) _fence.Height = _normalHeight;
             Scroller.Visibility = _fence.Collapsed ? Visibility.Collapsed : Visibility.Visible;
             _fence.PropertyChanged += (_, e) =>
             {
@@ -229,70 +225,33 @@ namespace Fangcun
         }
 
         // ---------- 跨显示器记忆（副屏拔插后还原位置）----------
-        // 两套位置各记一份、互不覆盖：
-        //   主记忆 ScreenId/RelX/RelY        —— 围栏"应该待在哪块屏、屏上哪个位置"（副屏在场时用它）
-        //   兜底记忆 FallbackScreenId/RelX/Y —— 主记忆的屏不在场时，停放在当前屏（通常是主屏）的位置
-        // 这样副屏拔掉后摆在主屏的位置被记住，重插副屏仍回副屏，再次拔掉又回到那个主屏位置。
+        // 位置记忆：一块屏一份（Fence.Placements），归属屏点 HomeScreenId。
+        // 只有「用户自己拖动」或「窗口本来就在归属屏上」才回写，避免副屏被拔的瞬间系统把窗口
+        // 甩到主屏、把主屏上的临时落点覆盖掉。
         private void UpdateScreenMemory()
         {
             try
             {
                 // 用窗口中心的屏幕坐标判定所在显示器，而非 Screen.FromHandle(_hwnd)：
-                // 挂桌面壳(owner=SHELLDLL_DefView)的分层顶层窗经 FromHandle/MonitorFromWindow 常误报主屏，
-                // 会把 ScreenId 错记成主屏并落盘，导致重启后按“主屏”还原。FromPoint 基于真实位置，免疫该失真。
+                // 挂桌面壳(owner=SHELLDLL_DefView)的顶层窗经 FromHandle/MonitorFromWindow 常误报主屏。
                 var center = new System.Drawing.Point(
                     (int)(Left + Math.Max(ActualWidth, 1) / 2),
                     (int)(Top + Math.Max(ActualHeight, 1) / 2));
                 var cur = System.Windows.Forms.Screen.FromPoint(center);
-                var wa = cur.WorkingArea;
-                double relX = Left - wa.Left, relY = Top - wa.Top;
 
-                bool rememberedPresent = !string.IsNullOrEmpty(_fence.ScreenId)
-                    && System.Windows.Forms.Screen.AllScreens.Any(s => s.DeviceName == _fence.ScreenId);
+                bool homePresent = !string.IsNullOrEmpty(_fence.HomeScreenId)
+                    && System.Windows.Forms.Screen.AllScreens.Any(s => s.DeviceName == _fence.HomeScreenId);
 
-                // ① 主记忆的屏在场，且窗口就在它上面 → 更新主记忆
-                if (rememberedPresent && _fence.ScreenId == cur.DeviceName)
+                if (_userMoving || string.IsNullOrEmpty(_fence.HomeScreenId) || _fence.HomeScreenId == cur.DeviceName)
                 {
-                    _fence.RelX = relX;
-                    _fence.RelY = relY;
-                    return;
+                    string old = _fence.HomeScreenId ?? "";
+                    App.RememberPlacement(_fence, cur);
+                    if (old != _fence.HomeScreenId)
+                        Log($"位置记忆: 换屏 {old} -> {_fence.HomeScreenId}");
                 }
-
-                // ② 主记忆的屏在场，且【用户正拖着围栏】跨到别的屏 → 主动换屏：改写主记忆，兜底记忆作废。
-                //    限定 _userMoving（拖动，含移动/缩放；不能用 _userSizing——那只在拖边缘缩放时为真，
-                //    单纯把围栏拖到别的屏就识别不到）。副屏刚插回时系统先把窗口留在主屏、随后才由
-                //    DisplaySettingsChanged 还原回副屏；那一瞬间 _userMoving=false，不会被误判成换屏。
-                if (rememberedPresent && _userMoving)
+                else if (!homePresent)
                 {
-                    string oldId = _fence.ScreenId ?? "";
-                    _fence.ScreenId = cur.DeviceName;
-                    _fence.RelX = relX;
-                    _fence.RelY = relY;
-                    _fence.FallbackScreenId = null;
-                    _fence.FallbackRelX = 0;
-                    _fence.FallbackRelY = 0;
-                    Log($"UpdateScreenMemory: 换屏 {oldId} -> {_fence.ScreenId} (RelX={relX:0}, RelY={relY:0})");
-                    return;
-                }
-
-                // ③ 主记忆的屏不在场（副屏被拔）：此刻在主屏只是系统兜底，绝不覆盖主记忆。
-                //    兜底记忆只在【用户自己拖动】时写：否则拔掉副屏的瞬间系统把窗口甩到主屏，
-                //    LocationChanged 会把上次用户摆好的主屏位置覆盖掉 —— 这正是"回到主屏的位置
-                //    不是上次记住的地址"的根因。
-                if (_userMoving)
-                {
-                    _fence.FallbackScreenId = cur.DeviceName;
-                    _fence.FallbackRelX = relX;
-                    _fence.FallbackRelY = relY;
-                    Log($"UpdateScreenMemory: 兜底位 {cur.DeviceName} (RelX={relX:0}, RelY={relY:0})");
-                }
-
-                // 老配置没有主记忆：顺手把当前位置记成主记忆（初始化时也要记，不限定拖动）
-                if (string.IsNullOrEmpty(_fence.ScreenId))
-                {
-                    _fence.ScreenId = cur.DeviceName;
-                    _fence.RelX = relX;
-                    _fence.RelY = relY;
+                    // 归属屏不在场，当前只是借用别的屏显示：不覆盖任何记忆
                 }
             }
             catch (Exception ex)
@@ -302,45 +261,51 @@ namespace Fangcun
         }
 
         // 显示器配置变化（拔/插副屏）：
-        //   记忆的显示器重新出现 → 还原到它的相对位置；
-        //   记忆的显示器仍不在、而窗口被系统甩到所有屏幕之外 → 用兜底记忆救回来（其余情况交给系统/用户拖动）。
+        //   归属屏重新出现 → 还原到该屏的位置；
+        //   归属屏仍不在、而窗口被甩到所有屏幕之外 → 用现有任一记忆救回来（其余交给系统/用户拖动）。
         private void SystemEvents_DisplaySettingsChanged(object? sender, EventArgs e)
         {
             try
             {
-                if (!string.IsNullOrEmpty(_fence.ScreenId))
+                if (!string.IsNullOrEmpty(_fence.HomeScreenId)
+                    && _fence.Placements.TryGetValue(_fence.HomeScreenId!, out var home))
                 {
-                    var scr = System.Windows.Forms.Screen.AllScreens.FirstOrDefault(s => s.DeviceName == _fence.ScreenId);
+                    var scr = System.Windows.Forms.Screen.AllScreens.FirstOrDefault(s => s.DeviceName == _fence.HomeScreenId);
                     if (scr != null)
                     {
-                        PlaceRelative(scr, _fence.RelX, _fence.RelY);
+                        PlaceRelative(scr, home.X, home.Y);
                         return;
                     }
                 }
-                if (IsOffAllScreens() && !string.IsNullOrEmpty(_fence.FallbackScreenId))
+                if (IsOffAllScreens())
                 {
-                    var fb = System.Windows.Forms.Screen.AllScreens.FirstOrDefault(s => s.DeviceName == _fence.FallbackScreenId);
-                    if (fb != null) PlaceRelative(fb, _fence.FallbackRelX, _fence.FallbackRelY);
+                    foreach (var s in System.Windows.Forms.Screen.AllScreens)
+                    {
+                        if (!_fence.Placements.TryGetValue(s.DeviceName, out var p)) continue;
+                        PlaceRelative(s, p.X, p.Y);
+                        break;
+                    }
                 }
             }
             catch { }
         }
 
-        // 按「某显示器工作区左上角 + 相对偏移」摆放，并夹回该工作区内
+        // 按「某显示器工作区左上角 + 相对偏移」摆放，并夹回该工作区内（两边都换算成 DIP 再算）
         private void PlaceRelative(System.Windows.Forms.Screen scr, double relX, double relY)
         {
-            var wa = scr.WorkingArea;
+            var wa = Dpi.WorkAreaDip(scr, Dpi.ScaleOf(scr));
             Left = wa.Left + relX;
             Top = wa.Top + relY;
             if (Left < wa.Left) Left = wa.Left + 8;
             if (Top < wa.Top) Top = wa.Top + 8;
             // 夹取必须用【配置尺寸】而非运行时 Width/Height：DPI 变更瞬间 WPF 会把 DIP 尺寸乘缩放比，
             // 用被污染的值夹取会把位置也算歪（表现为拔插后围栏位置跟着跑）。
-            double cfgW = _fence.Width, cfgH = _fence.Collapsed ? _titleBarHeight : _fence.Height;
+            double cfgW = _fence.Width, cfgH = _fence.Collapsed ? _titleBarHeight : _fence.ExpandedHeight;
             if (Left + cfgW > wa.Right) Left = wa.Right - cfgW - 8;
             if (Top + cfgH > wa.Bottom) Top = wa.Bottom - cfgH - 8;
             _fence.X = Left;
             _fence.Y = Top;
+            App.RememberPlacement(_fence, scr);
             Save();
             // 自适应开启时，跨屏移动后重算背景
             if (_fence.Style.UseWallpaperTint) { _tintDebounce.Stop(); _tintDebounce.Start(); }
@@ -352,11 +317,11 @@ namespace Fangcun
         // 窗口是否已经落在所有显示器的工作区之外（拔屏后系统没搬或搬歪的场景）
         private bool IsOffAllScreens()
         {
-            var rect = new System.Drawing.Rectangle(
-                (int)Left, (int)Top,
-                Math.Max((int)ActualWidth, 1), Math.Max((int)ActualHeight, 1));
+            var rect = new System.Drawing.RectangleF(
+                (float)Left, (float)Top,
+                (float)Math.Max(ActualWidth, 1), (float)Math.Max(ActualHeight, 1));
             foreach (var s in System.Windows.Forms.Screen.AllScreens)
-                if (System.Drawing.Rectangle.Intersect(rect, s.WorkingArea).Width > 0) return false;
+                if (Dpi.WorkAreaDip(s, Dpi.ScaleOf(s)).IntersectsWith(rect)) return false;
             return true;
         }
 
@@ -900,9 +865,9 @@ namespace Fangcun
                 {
                     Log($"CommitSize '{_fence.Title}': {_fence.Width:F1}x{_fence.Height:F1} -> {ActualWidth:F1}x{ActualHeight:F1}");
                     _fence.Width = ActualWidth;
-                    _fence.Height = ActualHeight;
+                    _fence.ExpandedHeight = ActualHeight;
                     _normalHeight = Math.Max(ActualHeight, 80);
-                    _fence.NormalHeight = _normalHeight;
+                    _fence.ExpandedHeight = _normalHeight;
                     Save();
                 }
                 _userSizing = false;
@@ -1191,10 +1156,9 @@ namespace Fangcun
             if (h <= ActualHeight + 0.5) return;   // 受工作区限制已经放不下更多：保持截断态，角标继续显示剩余数量
 
             Height = h;
-            _fence.Height = h;
-            // 撑大后的高度就是用户此刻认可的高度：同步到折叠前高度，避免折叠再展开又缩回去
+            _fence.ExpandedHeight = h;
+            // 撑大后的高度就是用户此刻认可的高度：折叠再展开时回到这里
             _normalHeight = h;
-            _fence.NormalHeight = h;
             _expanded = true;
             Save();
             RefreshBadge();
@@ -1617,9 +1581,9 @@ namespace Fangcun
         {
             if (!_fence.Collapsed)
             {
-                // 记下折叠前的真实高度（单独字段持久化），折叠本身绝不改动用户的尺寸设定
-                _normalHeight = ActualHeight > 80 ? ActualHeight : (_fence.NormalHeight > 80 ? _fence.NormalHeight : 320);
-                _fence.NormalHeight = _normalHeight;
+                // 记下折叠前的真实高度（ExpandedHeight 是唯一真相源），折叠本身绝不改动用户的尺寸设定
+                _normalHeight = ActualHeight > 80 ? ActualHeight : (_fence.ExpandedHeight > 80 ? _fence.ExpandedHeight : 320);
+                _fence.ExpandedHeight = _normalHeight;
                 _fence.Collapsed = true;
                 Height = 40;
             }
@@ -1627,7 +1591,7 @@ namespace Fangcun
             {
                 _fence.Collapsed = false;
                 double h = _normalHeight > 80 ? _normalHeight : 320;
-                _fence.Height = h;   // 展开即恢复原高度，并确保落盘的是完整高度而不是 40
+                _fence.ExpandedHeight = h;   // 展开即恢复原高度
                 Height = h;
             }
             Save();

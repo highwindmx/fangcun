@@ -20,6 +20,8 @@ namespace Fangcun
 
         private static NotifyIcon? _tray;
         private static TaskbarDrawerWindow? _drawer;
+        // 每秒一次的守卫：桌面输入自愈 + 分层围栏交互粘滞复位（详见 DesktopGuard / FenceSurface.Watchdog）
+        private static System.Windows.Threading.DispatcherTimer? _guardTimer;
         // 退出中标记：抽屉窗口点 X 只最小化，只有真的退出才允许 Close
         public static bool IsShuttingDown { get; private set; }
         private static Mutex? _mutex;
@@ -142,7 +144,9 @@ namespace Fangcun
                         }
                         else if (down && vk == NativeMethods.VK_ESCAPE)
                         {
+                            // 快收菜单 + 围栏菜单都在这里收口（两者都不会自己响应 ESC）
                             FavoritesMenu.CloseMenuFromEscape();
+                            MenuDismisser.CloseIfOpen();
                         }
                     }
                     catch { }
@@ -156,13 +160,25 @@ namespace Fangcun
 
         private static IntPtr MouseHookProc(int nCode, IntPtr wParam, IntPtr lParam)
         {
-            if (nCode >= 0 && wParam.ToInt32() == NativeMethods.WM_LBUTTONDOWN && _mouseHook != IntPtr.Zero)
+            if (nCode >= 0 && _mouseHook != IntPtr.Zero)
             {
-                // 围栏矩形 GetWindowRect 是物理坐标；钩子 pt 在 PerMonitorV2 下是逻辑坐标，
-                // 副屏 150% 下只有物理的 2/3，直接拿去比会把围栏内点击误判成围栏外 → 误清选中。
-                NativeMethods.GetCursorPos(out var physicalPt);
-                foreach (var w in SnapshotWindows())
-                    w.ClearSelectionIfOutside(physicalPt.X, physicalPt.Y);
+                int msg = wParam.ToInt32();
+                if (msg == NativeMethods.WM_LBUTTONDOWN || msg == NativeMethods.WM_RBUTTONDOWN
+                    || msg == NativeMethods.WM_MBUTTONDOWN)
+                {
+                    // 围栏菜单（WinForms ContextMenuStrip）：WPF 泵下没有“点外部关闭”，
+                    // 这里统一收口——任何非菜单处的按下（桌面、其他围栏、任务栏、托盘）都让菜单消失。
+                    NativeMethods.GetCursorPos(out var physicalPt);
+                    MenuDismisser.CloseIfClickOutside(physicalPt.X, physicalPt.Y);
+
+                    if (msg == NativeMethods.WM_LBUTTONDOWN)
+                    {
+                        // 围栏矩形 GetWindowRect 是物理坐标；钩子 pt 在 PerMonitorV2 下是逻辑坐标，
+                        // 副屏 150% 下只有物理的 2/3，直接拿去比会把围栏内点击误判成围栏外 → 误清选中。
+                        foreach (var w in SnapshotWindows())
+                            w.ClearSelectionIfOutside(physicalPt.X, physicalPt.Y);
+                    }
+                }
             }
             return NativeMethods.CallNextHookEx(_mouseHook, nCode, wParam, lParam);
         }
@@ -173,9 +189,11 @@ namespace Fangcun
         private static void UpdateToggleAllItem(ToolStripMenuItem item)
         {
             var wins = SnapshotWindows();
-            int n = wins.Length;
+            int n = wins.Length + (Config.UseLayeredBottomFence ? AppLayered.SurfaceCount : 0);
             item.Enabled = n > 0;
-            bool allHidden = wins.Length > 0 && wins.All(w => !w.IsDesktopVisible);
+            bool anyVisible = wins.Any(w => w.IsDesktopVisible)
+                              || (Config.UseLayeredBottomFence && AppLayered.AnyVisible);
+            bool allHidden = n > 0 && !anyVisible;
             item.Text = allHidden ? $"显示所有围栏（{n}）" : $"隐藏所有围栏（{n}）";
             item.Checked = allHidden;
         }
@@ -183,13 +201,20 @@ namespace Fangcun
         private static void ToggleAllFences()
         {
             var wins = SnapshotWindows();
-            if (wins.Length == 0) return;
+            bool layered = Config.UseLayeredBottomFence;
+            int surfaces = layered ? AppLayered.SurfaceCount : 0;
+            // 分层模式下围栏是一堆自绘桌面子窗，App._windows 里根本没有实例：
+            // 早期写的是 wins.Length == 0 直接 return，于是"隐藏所有围栏"完全无效。
+            if (wins.Length == 0 && surfaces == 0) return;
             // 与左键任务栏同语义：只要有任一可见就全部隐藏；全隐藏时全部显示
-            bool show = !wins.Any(w => w.IsDesktopVisible);
+            bool anyVisible = wins.Any(w => w.IsDesktopVisible)
+                              || (layered && AppLayered.AnyVisible);
+            bool show = !anyVisible;
             foreach (var w in wins)
             {
                 try { w.SetDesktopVisible(show); } catch { }
             }
+            if (layered) AppLayered.SetVisibleAll(show);
             Log(show ? "已显示所有围栏" : "已隐藏所有围栏");
         }
 
@@ -251,15 +276,35 @@ namespace Fangcun
                 base.OnStartup(e);
                 Config = Persistence.Load();
                 MigrateDrawerConfig();   // 老的单值抽屉源 → 集合，并清空旧字段
+                MigrateLayoutConfig();   // 两套位置记忆 → 每屏一份；两份高度 → ExpandedHeight
                 if (Config.Fences.Count == 0)
                     Config.Fences.Add(new Fence { Title = "我的围栏", X = 200, Y = 200 });
 
                 int i = 0;
-                foreach (var fence in Config.Fences)
+                foreach (var fence in Config.Fences) EnsureOnScreen(fence, i++);
+
+                // 迁移实验：开关开启时，Bottom 围栏走自绘分层桌面子窗；Top/Window 仍走原 FenceWindow。
+                if (Config.UseLayeredBottomFence)
                 {
-                    EnsureOnScreen(fence, i++);
-                    var w = new FenceWindow(fence, sendToBackOnLoad: true);
-                    w.Show();
+                    var bottom = Config.Fences.Where(f => f.LayerMode == LayerMode.Bottom).ToList();
+                    bool layeredOk = AppLayered.Start(bottom);
+                    foreach (var fence in Config.Fences)
+                    {
+                        if (fence.LayerMode != LayerMode.Bottom || !layeredOk)
+                        {
+                            var w = new FenceWindow(fence, sendToBackOnLoad: true);
+                            w.Show();
+                        }
+                    }
+                    AppLayered.Log($"[Layered] 迁移开关开启：Bottom={bottom.Count} 分层启动={layeredOk}");
+                }
+                else
+                {
+                    foreach (var fence in Config.Fences)
+                    {
+                        var w = new FenceWindow(fence, sendToBackOnLoad: true);
+                        w.Show();
+                    }
                 }
                 Save(); // 把 EnsureOnScreen 可能写入/修正的 ScreenId·RelX/RelY 立即落盘，避免依赖后续拖动才持久化
 
@@ -269,6 +314,10 @@ namespace Fangcun
                 SetupTaskbarDrawer();
                 FavoritesMenu.Initialize();
                 Fangcun.Xichuang.Launcher.Initialize();
+
+                // 桌面输入守卫：一次事故（2026-12-13）是模态弹窗把 Progman 置成 WS_DISABLED 后没恢复，
+                // 整个桌面拒绝鼠标输入（点一下只有提示音），进程退出也不回滚 —— 只能靠这里持续自愈。
+                StartGuardWatch();
             }
             catch (Exception ex)
             {
@@ -277,8 +326,21 @@ namespace Fangcun
             }
         }
 
-        private static readonly object _logLock = new();
-        internal static void Log(string msg)
+        // 每秒巡检：①桌面被禁用则当场恢复（否则整机点桌面无响应）②分层围栏的拖动/捕获粘滞复位。
+        private static void StartGuardWatch()
+        {
+            if (_guardTimer != null) return;
+            _guardTimer = new System.Windows.Threading.DispatcherTimer(TimeSpan.FromSeconds(1),
+                System.Windows.Threading.DispatcherPriority.Background, (_, _) =>
+                {
+                    DesktopGuard.EnsureEnabled();
+                    try { AppLayered.WatchdogAll(); } catch { }
+                }, Current.Dispatcher);
+            _guardTimer.Start();
+            DesktopGuard.EnsureEnabled();
+        }
+
+        private static readonly object _logLock = new();        internal static void Log(string msg)
         {
             try
             {
@@ -576,15 +638,21 @@ namespace Fangcun
             var wins = SnapshotWindows();
             var targets = fences.Select(f => wins.FirstOrDefault(w => w.Fence.Id == f.Id))
                                 .Where(w => w != null).Select(w => w!).ToList();
-            if (targets.Count == 0) { Log("抽屉围栏窗口未找到"); return; }
+            var ids = fences.Select(f => f.Id).ToList();
+            bool layered = Config.UseLayeredBottomFence;
+            int layeredCount = layered ? AppLayered.SurfaceCount : 0;
+            if (targets.Count == 0 && layeredCount == 0) { Log("抽屉围栏窗口未找到"); return; }
 
-            bool show = !targets.Any(w => w.IsDesktopVisible);
+            bool anyVisible = targets.Any(w => w.IsDesktopVisible)
+                              || (layered && AppLayered.AnyVisibleIn(ids));
+            bool show = !anyVisible;
             foreach (var w in targets)
             {
                 try { w.SetDesktopVisible(show); }
                 catch (Exception ex) { Log($"切换围栏显隐失败: {ex.Message}"); }
             }
-            Log($"任务栏左键：{(show ? "显示" : "隐藏")} {targets.Count} 个抽屉围栏");
+            int ln = layered ? AppLayered.SetVisibleByFenceIds(ids, show) : 0;
+            Log($"任务栏左键：{(show ? "显示" : "隐藏")} {targets.Count + ln} 个抽屉围栏");
         }
 
         // explorer.exe 的【绝对路径】。JumpTask.ApplicationPath 必须是完整路径，
@@ -760,6 +828,7 @@ namespace Fangcun
             try { FavoritesMenu.Shutdown(); } catch { }
             try { UninstallGlobalMouseHook(); } catch { }
             try { UninstallGlobalKeyboardHook(); } catch { }
+            try { AppLayered.Stop(); } catch { }
             _tray?.Dispose();
             if (_ownsMutex) _mutex?.ReleaseMutex();
             _mutex?.Dispose();
@@ -783,6 +852,8 @@ namespace Fangcun
                 }
                 catch { }
             }
+            // 迁移版分层围栏也参与围栏区域判定，避免在分层围栏上双击误弹快收
+            if (Config.UseLayeredBottomFence && AppLayered.IsPointOver(x, y)) return true;
             return false;
         }
 
@@ -804,86 +875,120 @@ namespace Fangcun
         internal static void Notify(string text)
             => _tray?.ShowBalloonTip(2500, "方寸", text, ToolTipIcon.Info);
 
-        // 防止历史版本把围栏坐标写成离屏/污染值（-2106 / 106x63）跑到屏外看不见。
-        // 多显示器两级记忆：
-        //   ① 主记忆(ScreenId+RelX/RelY)：围栏"该待在哪块屏、屏上哪个位置"，副屏在场时用它；
-        //   ② 兜底记忆(FallbackScreenId+RelX/RelY)：主记忆的屏不在场时，停放在当前屏的位置。
-        // 两套各记一份、互不覆盖：拔掉副屏回兜底位，插回副屏回主记忆。
+        // 启动时把每块围栏放回它该在的位置。三级回落：
+        //   ① 归属屏在场 → 用该屏那份相对记忆（每屏一份，互不覆盖）；
+        //   ② 归属屏不在场 → 任意一块在场的屏有记录就用它显示，但【不改归属屏】，插回即回原位；
+        //   ③ 都没有 → 按绝对 X/Y 找屏，找不到归主屏并依次错开。
+        // 单位：X/Y/Width/ExpandedHeight 是 DIP；Screen.WorkingArea 是物理像素 → 统一换算成 DIP 再算。
         private static void EnsureOnScreen(Fence fence, int index)
         {
+            // 历史配置可能把尺寸写坏了（例如折叠态把 40 落了盘），先按"未折叠"语义修一下
+            if (fence.Width < 120) fence.Width = 240;
+            if (fence.ExpandedHeight < 80) fence.ExpandedHeight = 320;
+
             var screens = Screen.AllScreens;
 
-            // 0) 历史配置可能把高度写坏了（例如折叠态把 40 落了盘），先按"未折叠"语义修一下
-            if (fence.Width < 120) fence.Width = 240;
-            if (!fence.Collapsed && fence.Height < 80) fence.Height = 320;
+            // ① 归属屏在场
+            if (TryPlaceOn(fence, fence.HomeScreenId, screens)) return;
 
-            // 1) 主记忆的显示器当前仍连接 → 还原到该显示器上的相对位置
-            if (!string.IsNullOrEmpty(fence.ScreenId))
-            {
-                var remembered = screens.FirstOrDefault(s => s.DeviceName == fence.ScreenId);
-                if (remembered != null)
-                {
-                    var wa = remembered.WorkingArea;
-                    fence.X = wa.Left + fence.RelX;
-                    fence.Y = wa.Top + fence.RelY;
-                    ClampTo(fence, wa);
-                    return;
-                }
-            }
+            // ② 归属屏不在：借用在场的屏里已有的那份记忆
+            foreach (var s in screens.OrderBy(s => s.DeviceName, StringComparer.OrdinalIgnoreCase))
+                if (TryPlaceOn(fence, s.DeviceName, screens)) return;
 
-            // 2) 主记忆的显示器不在（副屏被拔）→ 优先回到上次停放在当前屏的位置
-            if (!string.IsNullOrEmpty(fence.FallbackScreenId))
-            {
-                var fb = screens.FirstOrDefault(s => s.DeviceName == fence.FallbackScreenId);
-                if (fb != null)
-                {
-                    var wa = fb.WorkingArea;
-                    fence.X = wa.Left + fence.FallbackRelX;
-                    fence.Y = wa.Top + fence.FallbackRelY;
-                    ClampTo(fence, wa);
-                    return;   // 绝不改写 ScreenId：副屏插回时仍能回去
-                }
-            }
-
-            // 3) 两套记忆都用不上：用绝对坐标找当前所在屏；找不到再兜底主屏
-            Screen? target = screens.FirstOrDefault(s => s.WorkingArea.Contains((int)fence.X, (int)fence.Y));
-            if (target == null)
-            {
-                var rect = new Rectangle((int)fence.X, (int)fence.Y, (int)fence.Width, (int)fence.Height);
-                target = screens.FirstOrDefault(s => Rectangle.Intersect(rect, s.WorkingArea).Width > 0);
-            }
-            if (target == null)
+            // ③ 两套记录都用不上：按绝对坐标找屏，找不到兜底主屏
+            Screen target = screens.FirstOrDefault(s =>
+                                Dpi.WorkAreaDip(s, Dpi.ScaleOf(s)).Contains((float)fence.X, (float)fence.Y))
+                            ?? Screen.PrimaryScreen!;
+            var twa = Dpi.WorkAreaDip(target, Dpi.ScaleOf(target));
+            bool offAll = !screens.Any(s => Dpi.WorkAreaDip(s, Dpi.ScaleOf(s)).IntersectsWith(
+                new RectangleF((float)fence.X, (float)fence.Y, (float)fence.Width, (float)fence.Height)));
+            if (offAll)
             {
                 // 完全在所有屏幕外（含历史污染坐标）→ 归位主屏左上，依次错开
-                var wa = Screen.PrimaryScreen!.WorkingArea;
-                fence.X = wa.Left + 40 + index * 28;
-                fence.Y = wa.Top + 40 + index * 28;
+                var pwa = Dpi.WorkAreaDip(Screen.PrimaryScreen!, Dpi.ScaleOf(Screen.PrimaryScreen!));
+                fence.X = pwa.Left + 40 + index * 28;
+                fence.Y = pwa.Top + 40 + index * 28;
             }
-            else
-            {
-                // 在场上某屏：夹取回该屏内
-                ClampTo(fence, target.WorkingArea);
-            }
+            ClampTo(fence, twa);
+            RememberPlacement(fence, target);
+        }
 
-            // 把落点记进对应的记忆：有主记忆说明是副屏不在场 → 记兜底位；没有主记忆 → 记主记忆
-            var cur = screens.FirstOrDefault(s => s.WorkingArea.Contains((int)fence.X, (int)fence.Y))
-                      ?? target ?? Screen.PrimaryScreen!;
-            var cwa = cur.WorkingArea;
-            if (string.IsNullOrEmpty(fence.ScreenId))
+        // 把围栏记到某块屏（DIP 相对该屏工作区左上角），并把它设为归属屏。
+        internal static void RememberPlacement(Fence fence, Screen s)
+        {
+            var wa = Dpi.WorkAreaDip(s, Dpi.ScaleOf(s));
+            fence.Placements[s.DeviceName] = new FencePlacement { X = fence.X - wa.Left, Y = fence.Y - wa.Top };
+            fence.HomeScreenId = s.DeviceName;
+        }
+
+        // 该屏在场且有位置记录 → 摆上去（并用该屏 DIP 工作区夹取）。不改归属屏。
+        private static bool TryPlaceOn(Fence fence, string? screenId, Screen[] screens)
+        {
+            if (string.IsNullOrEmpty(screenId)) return false;
+            if (!fence.Placements.TryGetValue(screenId!, out var p)) return false;
+            var s = screens.FirstOrDefault(x => x.DeviceName == screenId);
+            if (s == null) return false;
+            var wa = Dpi.WorkAreaDip(s, Dpi.ScaleOf(s));
+            fence.X = wa.Left + p.X;
+            fence.Y = wa.Top + p.Y;
+            ClampTo(fence, wa);
+            return true;
+        }
+
+        // 一次性迁移旧布局字段：两套位置槽 → 每屏一份；两份高度 → ExpandedHeight。
+        private static void MigrateLayoutConfig()
+        {
+            var screens = Screen.AllScreens;
+            foreach (var f in Config.Fences)
             {
-                fence.ScreenId = cur.DeviceName;
-                fence.RelX = fence.X - cwa.Left;
-                fence.RelY = fence.Y - cwa.Top;
-            }
-            else
-            {
-                fence.FallbackScreenId = cur.DeviceName;
-                fence.FallbackRelX = fence.X - cwa.Left;
-                fence.FallbackRelY = fence.Y - cwa.Top;
+                // 旧配置带 Height/NormalHeight（可能互相打架且有折叠污染）→ 迁移成唯一真相源 ExpandedHeight。
+                // 注意不能只看 ExpandedHeight < 80：新字段默认就是 320，会把旧高度悄悄盖掉。
+                bool hasLegacyHeight = f.LegacyHeight.HasValue || f.LegacyNormalHeight.HasValue;
+                if (hasLegacyHeight || f.ExpandedHeight < 80)
+                {
+                    f.ExpandedHeight = f.LegacyNormalHeight is > 80 ? f.LegacyNormalHeight.Value
+                                     : f.LegacyHeight is > 80 ? f.LegacyHeight.Value
+                                     : f.ExpandedHeight > 80 ? f.ExpandedHeight : 320;
+                }
+                f.LegacyHeight = null;
+                f.LegacyNormalHeight = null;
+
+                if (f.Placements.Count == 0)
+                {
+                    // X/Y 落在某块在场的屏上 → 以它为准。旧 RelX 可能已过期（曾出现 X=415 / RelX=5 打架），
+                    // 而 X/Y 是上次真实落点，可信度更高。
+                    string? screenOfXY = null;
+                    foreach (var s in screens)
+                    {
+                        var wa = Dpi.WorkAreaDip(s, Dpi.ScaleOf(s));
+                        if (f.X >= wa.Left - 4 && f.X <= wa.Right && f.Y >= wa.Top - 4 && f.Y <= wa.Bottom)
+                        {
+                            f.Placements[s.DeviceName] = new FencePlacement { X = f.X - wa.Left, Y = f.Y - wa.Top };
+                            screenOfXY = s.DeviceName;
+                            break;
+                        }
+                    }
+                    // 旧主记忆的屏可能不在场，照样留一条（插回时回原位）
+                    if (!string.IsNullOrEmpty(f.ScreenId) && f.ScreenId != screenOfXY
+                        && !f.Placements.ContainsKey(f.ScreenId!))
+                    {
+                        f.Placements[f.ScreenId!] = new FencePlacement { X = f.RelX ?? 0, Y = f.RelY ?? 0 };
+                    }
+                    // 旧兜底记忆：那次停在别的屏上的位置
+                    if (!string.IsNullOrEmpty(f.FallbackScreenId) && !f.Placements.ContainsKey(f.FallbackScreenId!))
+                    {
+                        f.Placements[f.FallbackScreenId!] = new FencePlacement
+                        { X = f.FallbackRelX ?? 0, Y = f.FallbackRelY ?? 0 };
+                    }
+                    f.HomeScreenId = !string.IsNullOrEmpty(f.ScreenId) ? f.ScreenId : screenOfXY;
+                }
+
+                f.ScreenId = null; f.RelX = null; f.RelY = null;
+                f.FallbackScreenId = null; f.FallbackRelX = null; f.FallbackRelY = null;
             }
         }
 
-        private static void ClampTo(Fence fence, Rectangle wa)
+        private static void ClampTo(Fence fence, RectangleF wa)
         {
             if (fence.X < wa.Left) fence.X = wa.Left + 8;
             if (fence.Y < wa.Top) fence.Y = wa.Top + 8;
@@ -895,7 +1000,14 @@ namespace Fangcun
         {
             var fence = new Fence { Title = "新围栏", X = 320, Y = 320 };
             Config.Fences.Add(fence);
-            new FenceWindow(fence).Show();
+            if (Config.UseLayeredBottomFence && fence.LayerMode == LayerMode.Bottom && AppLayered.CreateFor(fence))
+            {
+                // 分层围栏已建
+            }
+            else
+            {
+                new FenceWindow(fence).Show();
+            }
             Save();
         }
     }
