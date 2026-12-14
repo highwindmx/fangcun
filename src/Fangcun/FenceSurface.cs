@@ -21,6 +21,7 @@ namespace Fangcun
     {
         readonly Fence _fence;
         IntPtr _hwnd, _hdcScreen, _memDC, _hbmp, _hOldBmp, _bits;
+        IntPtr _defView, _listView;                // 桌面宿主与图标列表（z 序巡检用）
         readonly LayeredDropTarget _drop;
         int _w, _h, _expandedH;                    // 当前宽/高、展开态高度（全是 DIP；Win32 边界处再乘 _scale）
         double _scale = 1.0;                       // 本围栏所在屏的缩放比（96 DPI = 1.0）
@@ -151,6 +152,8 @@ namespace Fangcun
             if (_hwnd == IntPtr.Zero) { AppLayered.Log($"[Surface] 建窗失败 '{_fence.Title}' err={Marshal.GetLastWin32Error()}"); return false; }
             lock (_byHwnd) _byHwnd[_hwnd] = this;
             _winX = x; _winY = y;
+            _defView = defView;
+            _listView = L.FindWindowEx(defView, IntPtr.Zero, "SysListView32", null);
             BumpZ();
             _hdcScreen = NativeMethods.GetDC(IntPtr.Zero);
             _memDC = NativeMethods.CreateCompatibleDC(_hdcScreen);
@@ -490,6 +493,33 @@ namespace Fangcun
             _anchorIndex = -1;
         }
 
+        // 有选中才清、才重绘：无选中的常态路径零开销
+        void ClearSelectionIfAny()
+        {
+            if (!_fence.Items.Any(x => x.IsSelected)) return;
+            ClearSelection();
+            Refresh();
+        }
+
+        // 点击落在本围栏之外（桌面/其它围栏/任意窗口）时清空选中。
+        // 分层围栏是 NOACTIVATE 桌面子窗，收不到 Deactivated / 焦点丢失，只能由 App 的全局鼠标钩子转进来
+        // （与 FenceWindow.ClearSelectionIfOutside 同一套机制），否则选中态会一直挂着。
+        public void ClearSelectionIfOutside(int screenX, int screenY)
+        {
+            if (_closed || _hwnd == IntPtr.Zero) return;
+            if (!_fence.Items.Any(x => x.IsSelected)) return;
+            if (!NativeMethods.GetWindowRect(_hwnd, out var r)) return;
+            if (screenX >= r.Left && screenX <= r.Right && screenY >= r.Top && screenY <= r.Bottom) return;
+            // 钩子回调里只判定，清选中（要重绘一帧位图）排到 Input 优先级，别拖慢系统输入
+            var app = System.Windows.Application.Current;
+            if (app == null) { ClearSelection(); Refresh(); return; }
+            app.Dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (_closed) return;
+                ClearSelectionIfAny();
+            }), DispatcherPriority.Input);
+        }
+
         List<FenceItem> SelectedItems() => _fence.Items.Where(x => x.IsSelected && !x.IsEllipsis).ToList();
 
         // ---------- 交互态收尾 ----------
@@ -516,10 +546,28 @@ namespace Fangcun
         public void Watchdog()
         {
             if (_closed || _hwnd == IntPtr.Zero) return;
+            EnsureAboveDesktopList();
             if (!_dragging && !_resizing && !_reordering && !_pressBadge && _pressItem == null) return;
             if ((NativeMethods.GetAsyncKeyState(NativeMethods.VK_LBUTTON) & 0x8000) != 0) return;
             AppLayered.Log($"[Surface] '{_fence.Title}' 交互态粘滞（左键已松），看门狗强制复位");
             EndInteraction();
+        }
+
+        // 桌面子窗的 z 序由外壳随时改写：激活桌面 / 点桌面图标时，SHELLDLL_DefView 会把
+        // SysListView32（桌面图标列表）提到最前，而分层子窗仍被 DWM 合成显示 ——
+        // 症状就是"围栏看得见、但整块点不动"（收不到任何鼠标消息，右键/双击全哑）。
+        // 系统只在建窗那一刻保证我们在顶层，之后没人维护，故每秒巡检：一旦被图标列表压住就重新提序。
+        void EnsureAboveDesktopList()
+        {
+            if (_closed || _hwnd == IntPtr.Zero || _defView == IntPtr.Zero || _listView == IntPtr.Zero) return;
+            if (!NativeMethods.IsWindowVisible(_hwnd)) return;
+            IntPtr h = L.GetWindow(_defView, L.GW_CHILD);
+            for (int i = 0; i < 64 && h != IntPtr.Zero; i++)
+            {
+                if (h == _hwnd) return;                              // 仍在图标列表之上，无需处理
+                if (h == _listView) { AppLayered.Log($"[Surface] '{_fence.Title}' 被桌面图标列表压住，重新提序"); BumpZ(); return; }
+                h = L.GetWindow(h, L.GW_HWNDNEXT);
+            }
         }
 
         void CommitReorder(int insertVisible)
@@ -566,7 +614,6 @@ namespace Fangcun
             switch (msg)
             {
                 case L.WM_ERASEBKGND: return new IntPtr(1);
-                case L.WM_TIMER: BumpZ(); return IntPtr.Zero;
                 // 交互被打断（别的窗口抢走捕获 / 系统取消模式）：必须立刻复位，
                 // 否则拖动态会一直挂着 —— 窗口跟着鼠标走、桌面点击被这层吃掉。
                 case L.WM_CANCELMODE: EndInteraction(false); return IntPtr.Zero;
@@ -647,6 +694,9 @@ namespace Fangcun
                     int x = (int)Math.Round(Dip(px)), y = (int)Math.Round(Dip(py));
                     var hit = HitTest(x, y);
                     HideTip();
+                    bool onItem = hit.tag == FenceSurfaceVisual.TagItem && hit.index >= 0 && hit.index < _visible.Count;
+                    // 点围栏内的非条目区域（标题栏/空白/按钮/角标）同样取消选中
+                    if (!onItem) ClearSelectionIfAny();
                     if (hit.tag == FenceSurfaceVisual.TagBadge)
                     {
                         // 右下角截断计数：单击（或双击的第一击）撑大围栏显示全部；拖动则转为缩放
@@ -672,7 +722,7 @@ namespace Fangcun
                         EndInteraction();
                         AppLayered.ShowContextMenu(_fence, hwnd, null, null);
                     }
-                    else if (hit.tag == FenceSurfaceVisual.TagItem && hit.index >= 0 && hit.index < _visible.Count)
+                    else if (onItem)
                     {
                         _pressItem = _visible[hit.index];
                         L.GetCursorPos(out _pressPt);
@@ -751,6 +801,7 @@ namespace Fangcun
                     var item = hit.tag == FenceSurfaceVisual.TagItem && hit.index >= 0 && hit.index < _visible.Count
                         ? _visible[hit.index] : null;
                     if (item != null && !item.IsSelected) { ClearSelection(); item.IsSelected = true; Refresh(); }
+                    else if (item == null) ClearSelectionIfAny();     // 空白/标题栏右键：选中态一并清掉
                     var selected = SelectedItems();
                     AppLayered.ShowContextMenu(_fence, hwnd, item, selected);
                     return IntPtr.Zero;

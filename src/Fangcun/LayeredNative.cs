@@ -67,6 +67,9 @@ namespace Fangcun
         [DllImport("user32.dll")] public static extern short GetKeyState(int vKey);
         public static bool IsDown(int vKey) => (GetKeyState(vKey) & 0x8000) != 0;
         [DllImport("user32.dll")] public static extern IntPtr GetParent(IntPtr hwnd);
+        // 兄弟窗 z 序遍历：DefView 的子窗从前往后枚举，用来判断围栏是否被桌面图标列表压住
+        public const uint GW_CHILD = 5, GW_HWNDNEXT = 2;
+        [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr hwnd, uint cmd);
         [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out NativeMethods.RECT rect);
         [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr hwnd, int x, int y, int w, int h, bool repaint);
         [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int w, int h, uint flags);

@@ -468,6 +468,13 @@ namespace Fangcun
         // 交互看门狗：清理"左键已松却还挂着拖动/捕获"的粘滞态（App 每秒调一次）。
         public static void WatchdogAll() { foreach (var s in _surfaces) s.Watchdog(); }
 
+        // 全局鼠标钩子用：点击落在某个分层围栏之外时清空它的条目选中（分层围栏无激活/焦点事件可依赖）。
+        public static void ClearSelectionOutside(int screenX, int screenY)
+        {
+            foreach (var s in _surfaces)
+                try { s.ClearSelectionIfOutside(screenX, screenY); } catch { }
+        }
+
         static void OnUserPrefChanged(object? sender, UserPreferenceChangedEventArgs e)
         {
             if (e.Category != UserPreferenceCategory.Desktop) return;

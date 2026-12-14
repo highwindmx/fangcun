@@ -171,12 +171,15 @@ namespace Fangcun
                     NativeMethods.GetCursorPos(out var physicalPt);
                     MenuDismisser.CloseIfClickOutside(physicalPt.X, physicalPt.Y);
 
-                    if (msg == NativeMethods.WM_LBUTTONDOWN)
+                    if (msg == NativeMethods.WM_LBUTTONDOWN || msg == NativeMethods.WM_RBUTTONDOWN)
                     {
-                        // 围栏矩形 GetWindowRect 是物理坐标；钩子 pt 在 PerMonitorV2 下是逻辑坐标，
-                        // 副屏 150% 下只有物理的 2/3，直接拿去比会把围栏内点击误判成围栏外 → 误清选中。
+                        // 坐标源铁律：app.manifest 已声明 PerMonitorV2，全进程统一物理像素；
+                        // GetCursorPos 与 GetWindowRect / 钩子 pt 同系，可直接比较（勿按旧说法把钩子 pt 当逻辑坐标）。
                         foreach (var w in SnapshotWindows())
                             w.ClearSelectionIfOutside(physicalPt.X, physicalPt.Y);
+                        // 分层围栏（置底模式）同一个判定入口：点围栏外就清选中
+                        if (Config.UseLayeredBottomFence)
+                            AppLayered.ClearSelectionOutside(physicalPt.X, physicalPt.Y);
                     }
                 }
             }
