@@ -23,6 +23,9 @@
 -   .NET 10 SDK（仅构建需要）
 -   运行时依赖：自包含版无；框架依赖版需 .NET 10 桌面运行时（x64）
 -   Visual Studio 2022（可选，命令行构建亦可）
+-   小内存占用：
+  <img width="1200" height="180" alt="SnowShot_2026-12-15_08-57-05" src="https://github.com/user-attachments/assets/662abbcd-6cf1-4b72-92b6-9280f299c083" />
+
 
 ## 构建
 
