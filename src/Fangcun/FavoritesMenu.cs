@@ -1183,7 +1183,10 @@ namespace Fangcun
         {
             try
             {
-                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(path) { UseShellExecute = true });
+                // 经 explorer.exe 转发，避免目标程序成为本进程的子进程
+                string explorer = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe");
+                string arg = path.EndsWith("\\") ? path + "\\" : path;
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(explorer, $"\"{arg}\"") { UseShellExecute = true });
             }
             catch (Exception ex)
             {

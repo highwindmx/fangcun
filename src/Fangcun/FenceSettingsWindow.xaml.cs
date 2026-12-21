@@ -1,6 +1,7 @@
 using System.Collections.Generic;
 using System.Windows;
 using System.Windows.Forms; // ColorDialog (WinForms)
+using System.Windows.Input;  // MouseButtonEventArgs (自绘标题栏拖动)
 using Color = System.Windows.Media.Color;
 
 namespace Fangcun
@@ -135,6 +136,14 @@ namespace Fangcun
             }
             return null;
         }
+
+        // 自绘标题栏（WindowStyle=None）：整条栏可拖动，关闭按钮固定在右上角。
+        private void TitleBar_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+        {
+            if (e.ButtonState == MouseButtonState.Pressed) DragMove();
+        }
+
+        private void Close_Click(object sender, RoutedEventArgs e) => Close();
 
         private void Done_Click(object sender, RoutedEventArgs e)
         {

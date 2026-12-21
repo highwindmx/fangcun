@@ -20,38 +20,23 @@ namespace Fangcun.Xichuang
     }
 
     /// <summary>
-    /// 打开文件/文件夹/快捷方式。.lnk 先解析出真实目标直达启动，
-    /// 任何解析不出来或不该直达的情况（管理员标志、MSI 通告式、UWP、目标已失效）一律回退给 Shell 启动 .lnk 本身。
-    /// 这样既保留了快捷方式的全部语义，又让调用方（围栏双击、栖窗归集/重开）拿到的是真实文件身份。
+    /// 打开文件/文件夹/快捷方式。统一经 explorer.exe 转发给 Shell 启动：
+    /// 目标程序由桌面 Explorer 拉起（父进程是 explorer 而不是本进程），避免任务管理器
+    /// 把目标程序整棵进程树的内存算到"方寸"名下；.lnk 的参数/工作目录/显示方式/提权（UAC）
+    /// 也由 Shell 原样解析。调用方（围栏双击、栖窗归集/重开）仍通过 ResolveTarget 拿真实文件身份。
     /// </summary>
     public static class ShellOpen
     {
-        /// <summary>打开路径。快捷方式能解析出目标就直达目标，否则回退 Shell。</summary>
+        private static readonly string ExplorerPath =
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe");
+
+        /// <summary>打开路径：交给 explorer.exe 转发给 Shell（文件关联、快捷方式、文件夹都适用）。</summary>
         public static void Open(string path)
         {
-            var t = ShortcutResolver.Resolve(path);
-            if (t != null)
-            {
-                try
-                {
-                    var psi = new ProcessStartInfo(t.TargetPath)
-                    {
-                        Arguments = t.Arguments,
-                        WorkingDirectory = t.WorkingDirectory,
-                        UseShellExecute = true,
-                        WindowStyle = t.ShowCmd switch
-                        {
-                            2 or 6 or 7 or 11 => ProcessWindowStyle.Minimized,
-                            3 => ProcessWindowStyle.Maximized,
-                            _ => ProcessWindowStyle.Normal
-                        }
-                    };
-                    Process.Start(psi);
-                    return;
-                }
-                catch { /* 直达失败：回退原来的快捷方式 */ }
-            }
-            Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
+            // explorer.exe 按普通命令行参数解析：路径带空格要加引号；
+            // 末尾反斜杠（如 D:\）会转义收尾引号，需要先翻倍。
+            string arg = path.EndsWith("\\") ? path + "\\" : path;
+            Process.Start(new ProcessStartInfo(ExplorerPath, $"\"{arg}\"") { UseShellExecute = true });
         }
 
         /// <summary>是否 Windows 快捷方式（.lnk）。</summary>

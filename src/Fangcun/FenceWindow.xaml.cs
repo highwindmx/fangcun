@@ -104,10 +104,14 @@ namespace Fangcun
             _fence.ExpandedHeight = _normalHeight;
             Height = _fence.Collapsed ? 40 : _normalHeight;
             Scroller.Visibility = _fence.Collapsed ? Visibility.Collapsed : Visibility.Visible;
+            ApplyTitleBarCorners();
             _fence.PropertyChanged += (_, e) =>
             {
                 if (e.PropertyName == nameof(Fence.Collapsed))
+                {
                     Scroller.Visibility = _fence.Collapsed ? Visibility.Collapsed : Visibility.Visible;
+                    ApplyTitleBarCorners();
+                }
                 else if (e.PropertyName == nameof(Fence.Overflow))
                     ApplyOverflowMode();
             };
@@ -1575,6 +1579,11 @@ namespace Fangcun
             Save();
             ScheduleBadgeUpdate();
         }
+
+        // 标题栏圆角：展开只圆顶部两角（外框 12 - Padding 6 = 6，与背景玻璃同心贴合），
+        // 折叠态整块围栏只剩标题条，四角全圆才不会在底角露出方角缺口。
+        private void ApplyTitleBarCorners()
+            => TitleBar.CornerRadius = _fence.Collapsed ? new CornerRadius(6) : new CornerRadius(6, 6, 0, 0);
 
         // ---------- 折叠 ----------
         private void BtnCollapse_Click(object sender, RoutedEventArgs e)

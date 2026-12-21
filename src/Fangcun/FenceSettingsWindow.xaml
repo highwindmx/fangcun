@@ -4,8 +4,8 @@
         xmlns:local="clr-namespace:Fangcun"
         Title="围栏设置" Width="380"
         SizeToContent="Height" MaxHeight="700" MinHeight="160"
-        ResizeMode="NoResize"
-        Background="#F5F5F7" WindowStyle="ToolWindow" FontFamily="Microsoft YaHei">
+        ResizeMode="NoResize" WindowStyle="None"
+        Background="#F5F5F7" WindowStartupLocation="CenterScreen" FontFamily="Microsoft YaHei">
     <Window.Resources>
         <Style TargetType="GroupBox">
             <Setter Property="HeaderTemplate">
@@ -36,108 +36,138 @@
             <Setter Property="VerticalAlignment" Value="Center"/>
         </Style>
     </Window.Resources>
-    <Grid Margin="16,14,16,14">
-        <Grid.RowDefinitions>
-            <RowDefinition Height="*"/>
-            <RowDefinition Height="Auto"/>
-        </Grid.RowDefinitions>
-        <ScrollViewer Grid.Row="0" VerticalScrollBarVisibility="Auto" x:Name="Scroller">
-            <StackPanel>
-                <GroupBox Header="背景" x:Name="GroupCustom">
-                    <Grid>
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="64"/>
-                            <ColumnDefinition Width="*"/>
-                        </Grid.ColumnDefinitions>
-                        <Grid.RowDefinitions>
-                            <RowDefinition Height="28"/><RowDefinition Height="24"/>
-                            <RowDefinition Height="28"/><RowDefinition Height="24"/>
-                        </Grid.RowDefinitions>
+    <Border Background="#F5F5F7" BorderBrush="#C8C8CE" BorderThickness="1">
+        <Grid>
+            <Grid.RowDefinitions>
+                <RowDefinition Height="34"/>
+                <RowDefinition Height="*"/>
+            </Grid.RowDefinitions>
 
-                        <TextBlock Grid.Row="0" Grid.Column="0" Style="{StaticResource Label}" Text="颜色"/>
-                        <StackPanel Grid.Row="0" Grid.Column="1" Orientation="Horizontal">
-                            <Rectangle Width="24" Height="18" Stroke="#999" StrokeThickness="1" Fill="{Binding Cfg.BgColor, Converter={StaticResource BrushConv}}"/>
-                            <TextBox x:Name="TxtBg" Width="74" Margin="6,0,0,0" Text="{Binding Cfg.BgColor, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" VerticalContentAlignment="Center" LostFocus="CustomColor_LostFocus"/>
-                            <Button Content="选择" Width="52" Margin="6,0,0,0" Click="PickBgColor_Click"/>
-                        </StackPanel>
-                        <TextBlock Grid.Row="1" Grid.Column="0" Style="{StaticResource Label}" Text="透明度"/>
-                        <Slider Grid.Row="1" Grid.Column="1" x:Name="BgAlpha" Minimum="0" Maximum="255" ValueChanged="BgAlpha_ValueChanged"/>
+            <!-- 自绘标题栏：关闭按钮统一放在右端、与窗口右边缘留 10px，位置可控且尺寸固定，
+                 替代原 ToolWindow 原生 ×（其位置随系统标题栏高度/缩放漂移，点起来太小）。 -->
+            <Border Grid.Row="0" Background="#EBEBEF" MouseLeftButtonDown="TitleBar_MouseLeftButtonDown">
+                <Grid>
+                    <TextBlock Text="围栏设置" VerticalAlignment="Center" Margin="14,0,0,0"
+                               FontSize="13" FontWeight="Bold" Foreground="#333"/>
+                    <Button x:Name="BtnClose" Content="✕" HorizontalAlignment="Right" VerticalAlignment="Center"
+                            Width="28" Height="26" Margin="0,0,10,0" Padding="0"
+                            Background="Transparent" BorderThickness="0" Cursor="Hand"
+                            Foreground="#666" FontSize="13" ToolTip="关闭" Click="Close_Click"/>
+                </Grid>
+            </Border>
 
-                        <TextBlock Grid.Row="2" Grid.Column="0" Style="{StaticResource Label}" Text="栏底色"/>
-                        <StackPanel Grid.Row="2" Grid.Column="1" Orientation="Horizontal">
-                            <Rectangle Width="24" Height="18" Stroke="#999" StrokeThickness="1" Fill="{Binding Cfg.TitleBarColor, Converter={StaticResource BrushConv}}"/>
-                            <TextBox x:Name="TxtBar" Width="74" Margin="6,0,0,0" Text="{Binding Cfg.TitleBarColor, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" VerticalContentAlignment="Center" LostFocus="CustomColor_LostFocus"/>
-                            <Button Content="选择" Width="52" Margin="6,0,0,0" Click="PickTitleBarColor_Click"/>
-                        </StackPanel>
-                        <TextBlock Grid.Row="3" Grid.Column="0" Style="{StaticResource Label}" Text="透明度"/>
-                        <Slider Grid.Row="3" Grid.Column="1" x:Name="BarAlpha" Minimum="0" Maximum="255" ValueChanged="BarAlpha_ValueChanged"/>
-                    </Grid>
-                </GroupBox>
+            <Grid Grid.Row="1" Margin="16,10,16,14">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="*"/>
+                    <RowDefinition Height="Auto"/>
+                </Grid.RowDefinitions>
+                <ScrollViewer Grid.Row="0" VerticalScrollBarVisibility="Auto" x:Name="Scroller">
+                    <StackPanel>
+                        <GroupBox Header="背景" x:Name="GroupCustom">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="64"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="28"/><RowDefinition Height="24"/>
+                                    <RowDefinition Height="28"/><RowDefinition Height="24"/>
+                                </Grid.RowDefinitions>
 
-                <GroupBox Header="标题栏">
-                    <Grid>
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="64"/>
-                            <ColumnDefinition Width="*"/>
-                        </Grid.ColumnDefinitions>
-                        <Grid.RowDefinitions>
-                            <RowDefinition Height="28"/><RowDefinition Height="24"/>
-                            <RowDefinition Height="28"/><RowDefinition Height="28"/>
-                        </Grid.RowDefinitions>
+                                <TextBlock Grid.Row="0" Grid.Column="0" Style="{StaticResource Label}" Text="颜色"/>
+                                <StackPanel Grid.Row="0" Grid.Column="1" Orientation="Horizontal">
+                                    <Rectangle Width="24" Height="18" Stroke="#999" StrokeThickness="1" Fill="{Binding Cfg.BgColor, Converter={StaticResource BrushConv}}"/>
+                                    <TextBox x:Name="TxtBg" Width="104" Margin="6,0,0,0" Text="{Binding Cfg.BgColor, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" VerticalContentAlignment="Center" LostFocus="CustomColor_LostFocus"/>
+                                    <Button Content="选择" Width="52" Margin="6,0,0,0" Click="PickBgColor_Click"/>
+                                </StackPanel>
+                                <TextBlock Grid.Row="1" Grid.Column="0" Style="{StaticResource Label}" Text="透明度"/>
+                                <Slider Grid.Row="1" Grid.Column="1" x:Name="BgAlpha" Minimum="0" Maximum="255" ValueChanged="BgAlpha_ValueChanged"/>
 
-                        <TextBlock Grid.Row="0" Grid.Column="0" Style="{StaticResource Label}" Text="字体"/>
-                        <ComboBox Grid.Row="0" Grid.Column="1" x:Name="TitleFont" SelectedItem="{Binding Cfg.TitleFontFamily, Mode=TwoWay}" ItemsSource="{Binding Fonts}"/>
+                                <TextBlock Grid.Row="2" Grid.Column="0" Style="{StaticResource Label}" Text="栏底色"/>
+                                <StackPanel Grid.Row="2" Grid.Column="1" Orientation="Horizontal">
+                                    <Rectangle Width="24" Height="18" Stroke="#999" StrokeThickness="1" Fill="{Binding Cfg.TitleBarColor, Converter={StaticResource BrushConv}}"/>
+                                    <TextBox x:Name="TxtBar" Width="104" Margin="6,0,0,0" Text="{Binding Cfg.TitleBarColor, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" VerticalContentAlignment="Center" LostFocus="CustomColor_LostFocus"/>
+                                    <Button Content="选择" Width="52" Margin="6,0,0,0" Click="PickTitleBarColor_Click"/>
+                                </StackPanel>
+                                <TextBlock Grid.Row="3" Grid.Column="0" Style="{StaticResource Label}" Text="透明度"/>
+                                <Slider Grid.Row="3" Grid.Column="1" x:Name="BarAlpha" Minimum="0" Maximum="255" ValueChanged="BarAlpha_ValueChanged"/>
+                            </Grid>
+                        </GroupBox>
 
-                        <TextBlock Grid.Row="1" Grid.Column="0" Style="{StaticResource Label}" Text="大小"/>
-                        <Slider Grid.Row="1" Grid.Column="1" Minimum="8" Maximum="40" Value="{Binding Cfg.TitleFontSize, Mode=TwoWay}"/>
+                        <GroupBox Header="标题栏">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="64"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="28"/><RowDefinition Height="24"/>
+                                    <RowDefinition Height="28"/><RowDefinition Height="28"/>
+                                </Grid.RowDefinitions>
 
-                        <TextBlock Grid.Row="2" Grid.Column="0" Style="{StaticResource Label}" Text="颜色"/>
-                        <StackPanel Grid.Row="2" Grid.Column="1" Orientation="Horizontal">
-                            <Rectangle Width="24" Height="18" Stroke="#999" StrokeThickness="1" Fill="{Binding Cfg.TitleColor, Converter={StaticResource BrushConv}}"/>
-                            <TextBox x:Name="TxtTitleColor" Width="74" Margin="6,0,0,0" Text="{Binding Cfg.TitleColor, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" VerticalContentAlignment="Center" LostFocus="CustomColor_LostFocus"/>
-                            <Button Content="选择" Width="52" Margin="6,0,0,0" Click="PickTitleColor_Click"/>
-                        </StackPanel>
+                                <TextBlock Grid.Row="0" Grid.Column="0" Style="{StaticResource Label}" Text="字体"/>
+                                <ComboBox Grid.Row="0" Grid.Column="1" x:Name="TitleFont" SelectedItem="{Binding Cfg.TitleFontFamily, Mode=TwoWay}" ItemsSource="{Binding Fonts}"/>
 
-                        <TextBlock Grid.Row="3" Grid.Column="0" Style="{StaticResource Label}" Text="对齐"/>
-                        <ComboBox Grid.Row="3" Grid.Column="1" Height="24" SelectedValue="{Binding Cfg.TitleAlign, Mode=TwoWay}" SelectedValuePath="Content">
-                            <ComboBoxItem Content="Left"/><ComboBoxItem Content="Center"/><ComboBoxItem Content="Right"/>
-                        </ComboBox>
-                    </Grid>
-                </GroupBox>
+                                <StackPanel Grid.Row="1" Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                                    <TextBlock Style="{StaticResource Label}" Text="大小"/>
+                                    <TextBlock Style="{StaticResource Label}" Margin="4,0,0,0"
+                                               Text="{Binding Cfg.TitleFontSize, StringFormat='{}{0:0}'}"/>
+                                </StackPanel>
+                                <Slider Grid.Row="1" Grid.Column="1" Minimum="8" Maximum="40" Value="{Binding Cfg.TitleFontSize, Mode=TwoWay}"/>
 
-                <GroupBox Header="条目">
-                    <Grid>
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="64"/>
-                            <ColumnDefinition Width="*"/>
-                        </Grid.ColumnDefinitions>
-                        <Grid.RowDefinitions>
-                            <RowDefinition Height="28"/><RowDefinition Height="24"/>
-                            <RowDefinition Height="28"/><RowDefinition Height="24"/>
-                        </Grid.RowDefinitions>
+                                <TextBlock Grid.Row="2" Grid.Column="0" Style="{StaticResource Label}" Text="颜色"/>
+                                <StackPanel Grid.Row="2" Grid.Column="1" Orientation="Horizontal">
+                                    <Rectangle Width="24" Height="18" Stroke="#999" StrokeThickness="1" Fill="{Binding Cfg.TitleColor, Converter={StaticResource BrushConv}}"/>
+                                    <TextBox x:Name="TxtTitleColor" Width="104" Margin="6,0,0,0" Text="{Binding Cfg.TitleColor, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" VerticalContentAlignment="Center" LostFocus="CustomColor_LostFocus"/>
+                                    <Button Content="选择" Width="52" Margin="6,0,0,0" Click="PickTitleColor_Click"/>
+                                </StackPanel>
 
-                        <TextBlock Grid.Row="0" Grid.Column="0" Style="{StaticResource Label}" Text="字体"/>
-                        <ComboBox Grid.Row="0" Grid.Column="1" x:Name="ItemFont" SelectedItem="{Binding Cfg.ItemFontFamily, Mode=TwoWay}" ItemsSource="{Binding Fonts}"/>
+                                <TextBlock Grid.Row="3" Grid.Column="0" Style="{StaticResource Label}" Text="对齐"/>
+                                <ComboBox Grid.Row="3" Grid.Column="1" Height="24" SelectedValue="{Binding Cfg.TitleAlign, Mode=TwoWay}" SelectedValuePath="Content">
+                                    <ComboBoxItem Content="Left"/><ComboBoxItem Content="Center"/><ComboBoxItem Content="Right"/>
+                                </ComboBox>
+                            </Grid>
+                        </GroupBox>
 
-                        <TextBlock Grid.Row="1" Grid.Column="0" Style="{StaticResource Label}" Text="大小"/>
-                        <Slider Grid.Row="1" Grid.Column="1" Minimum="8" Maximum="32" Value="{Binding Cfg.ItemFontSize, Mode=TwoWay}"/>
+                        <GroupBox Header="条目">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="64"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="28"/><RowDefinition Height="24"/>
+                                    <RowDefinition Height="28"/><RowDefinition Height="24"/>
+                                </Grid.RowDefinitions>
 
-                        <TextBlock Grid.Row="2" Grid.Column="0" Style="{StaticResource Label}" Text="颜色"/>
-                        <StackPanel Grid.Row="2" Grid.Column="1" Orientation="Horizontal">
-                            <Rectangle Width="24" Height="18" Stroke="#999" StrokeThickness="1" Fill="{Binding Cfg.ItemColor, Converter={StaticResource BrushConv}}"/>
-                            <TextBox x:Name="TxtItemColor" Width="74" Margin="6,0,0,0" Text="{Binding Cfg.ItemColor, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" VerticalContentAlignment="Center" LostFocus="CustomColor_LostFocus"/>
-                            <Button Content="选择" Width="52" Margin="6,0,0,0" Click="PickItemColor_Click"/>
-                        </StackPanel>
+                                <TextBlock Grid.Row="0" Grid.Column="0" Style="{StaticResource Label}" Text="字体"/>
+                                <ComboBox Grid.Row="0" Grid.Column="1" x:Name="ItemFont" SelectedItem="{Binding Cfg.ItemFontFamily, Mode=TwoWay}" ItemsSource="{Binding Fonts}"/>
 
-                        <TextBlock Grid.Row="3" Grid.Column="0" Style="{StaticResource Label}" Text="显示名称"/>
-                        <CheckBox Grid.Row="3" Grid.Column="1" IsChecked="{Binding Cfg.ShowItemName, Mode=TwoWay}" VerticalAlignment="Center"/>
-                    </Grid>
-                </GroupBox>
-            </StackPanel>
-        </ScrollViewer>
+                                <StackPanel Grid.Row="1" Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                                    <TextBlock Style="{StaticResource Label}" Text="大小"/>
+                                    <TextBlock Style="{StaticResource Label}" Margin="4,0,0,0"
+                                               Text="{Binding Cfg.ItemFontSize, StringFormat='{}{0:0}'}"/>
+                                </StackPanel>
+                                <Slider Grid.Row="1" Grid.Column="1" Minimum="8" Maximum="32" Value="{Binding Cfg.ItemFontSize, Mode=TwoWay}"/>
 
-        <Border Grid.Row="1" BorderBrush="#E2E2E7" BorderThickness="0,1,0,0" Padding="0,10,0,0" Margin="0,2,0,0">
-            <Button Content="完成" Width="88" Height="26" HorizontalAlignment="Right" Click="Done_Click"/>
-        </Border>
-    </Grid>
+                                <TextBlock Grid.Row="2" Grid.Column="0" Style="{StaticResource Label}" Text="颜色"/>
+                                <StackPanel Grid.Row="2" Grid.Column="1" Orientation="Horizontal">
+                                    <Rectangle Width="24" Height="18" Stroke="#999" StrokeThickness="1" Fill="{Binding Cfg.ItemColor, Converter={StaticResource BrushConv}}"/>
+                                    <TextBox x:Name="TxtItemColor" Width="104" Margin="6,0,0,0" Text="{Binding Cfg.ItemColor, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" VerticalContentAlignment="Center" LostFocus="CustomColor_LostFocus"/>
+                                    <Button Content="选择" Width="52" Margin="6,0,0,0" Click="PickItemColor_Click"/>
+                                </StackPanel>
+
+                                <TextBlock Grid.Row="3" Grid.Column="0" Style="{StaticResource Label}" Text="显示名称"/>
+                                <CheckBox Grid.Row="3" Grid.Column="1" IsChecked="{Binding Cfg.ShowItemName, Mode=TwoWay}" VerticalAlignment="Center"/>
+                            </Grid>
+                        </GroupBox>
+                    </StackPanel>
+                </ScrollViewer>
+
+                <Border Grid.Row="1" BorderBrush="#E2E2E7" BorderThickness="0,1,0,0" Padding="0,10,0,0" Margin="0,2,0,0">
+                    <Button Content="完成" Width="88" Height="26" HorizontalAlignment="Right" Click="Done_Click"/>
+                </Border>
+            </Grid>
+        </Grid>
+    </Border>
 </Window>

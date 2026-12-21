@@ -115,10 +115,22 @@ namespace Fangcun
             grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
 
-            // 标题栏
+            // 标题栏：外层 Border 承载圆角背景，内层 Grid 排标题/按钮。
+            // 折叠态整块围栏只剩标题栏（高 40），四角全圆才能贴合背景玻璃的圆角；
+            // 展开态只圆顶部两角（外框圆角 12 - BodyPad 6 = 6），底部直角接条目区，避免悬浮条割裂感。
             var barH = SurfaceMetrics.BarH(s);
-            var titleBar = new C.Grid { Height = barH, Tag = TagTitle, Background = Brush(s.TitleBarColor) };
-            Grid.SetRow(titleBar, 0);
+            var barCorner = _fence.Collapsed
+                ? new CornerRadius(6)
+                : new CornerRadius(6, 6, 0, 0);
+            var titleBarBg = new C.Border
+            {
+                Height = barH,
+                Tag = TagTitle,
+                CornerRadius = barCorner,
+                Background = Brush(s.TitleBarColor),
+            };
+            Grid.SetRow(titleBarBg, 0);
+            var titleBar = new C.Grid();
             var title = new TextBlock
             {
                 Text = _fence.Title,
@@ -147,7 +159,8 @@ namespace Fangcun
             strip.Children.Add(MakeGlyph("⋯", TagBtnMenu, s.TitleColor));
             strip.Children.Add(MakeGlyph("▾", TagBtnCollapse, s.TitleColor));
             titleBar.Children.Add(strip);
-            grid.Children.Add(titleBar);
+            titleBarBg.Child = titleBar;
+            grid.Children.Add(titleBarBg);
             Register(title, TagTitle, -1);
             Register(strip.Children[0], TagBtnMenu, -1);
             Register(strip.Children[1], TagBtnCollapse, -1);

@@ -103,6 +103,7 @@ namespace Fangcun
 
         public static void Stop()
         {
+            ReleaseGhostOverlays();
             foreach (var s in _surfaces) s.Dispose();
             _surfaces.Clear();
             _started = false;
@@ -216,12 +217,21 @@ namespace Fangcun
                 if (string.IsNullOrEmpty(path) || (!File.Exists(path) && !Directory.Exists(path)))
                 {
                     Log($"[Layered] 打开失败（路径不存在）: {path}");
+                    // 与旧 FenceWindow.OpenItem 一致：路径没了必须给出用户可见的反馈，
+                    // 不能只写日志（分层围栏是桌面子窗，静默返回会被当成"点了没反应"）。
+                    System.Windows.MessageBox.Show("找不到文件，原文件可能已被移动或重命名。",
+                        "方寸", MessageBoxButton.OK, MessageBoxImage.Warning);
                     return;
                 }
                 Fangcun.Xichuang.ShellOpen.Open(path);
                 Log($"[Layered] 打开 '{item.DisplayName}'");
             }
-            catch (Exception ex) { Log($"[Layered] 打开异常: {ex.Message}"); }
+            catch (Exception ex)
+            {
+                Log($"[Layered] 打开异常: {ex.Message}");
+                System.Windows.MessageBox.Show("无法打开该文件。",
+                    "方寸", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
         }
 
         // ---------- 右键菜单（全量对齐 FenceWindow）----------
@@ -322,12 +332,12 @@ namespace Fangcun
                     }) { Checked = fence.SyncMode == SyncMode.Watch });
                     cm.Items.Add(sync);
 
-                    // 层叠模式
+                    // 层叠模式（选项显示中文标签，不再暴露英文枚举名）
                     var layer = new WF.ToolStripMenuItem("层叠模式");
-                    foreach (var m in new[] { LayerMode.Bottom, LayerMode.Top, LayerMode.Window })
+                    foreach (var (m, label) in new[] { (LayerMode.Bottom, "底部"), (LayerMode.Top, "顶部"), (LayerMode.Window, "窗口") })
                     {
                         var mm = m;
-                        var it = new WF.ToolStripMenuItem(mm.ToString(), null, (_, _) =>
+                        var it = new WF.ToolStripMenuItem(label, null, (_, _) =>
                         {
                             fence.LayerMode = mm; App.Save();
                             MessageBox.Show("切换层叠模式将在下次启动生效。", "方寸");
@@ -371,8 +381,26 @@ namespace Fangcun
                 string p = ResolvePath(item);
                 if (Directory.Exists(p)) Process.Start(new ProcessStartInfo("explorer.exe", $"\"{p}\"") { UseShellExecute = true });
                 else if (File.Exists(p)) Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{p}\"") { UseShellExecute = true });
+                else
+                {
+                    // 与旧 FenceWindow.ItemOpenLocation_Click 三级回落完全一致：
+                    // 目标不在 → 退回其所在目录（文件删了目录还在时最有用）→ 目录也不在才提示。
+                    var dir = Path.GetDirectoryName(p);
+                    if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir))
+                        Process.Start(new ProcessStartInfo("explorer.exe", $"\"{dir}\"") { UseShellExecute = true });
+                    else
+                    {
+                        Log($"[Layered] 打开所在位置失败（路径不存在）: {p}");
+                        System.Windows.MessageBox.Show("找不到该文件的位置，原文件可能已被移动或重命名。",
+                            "方寸", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    }
+                }
             }
-            catch { }
+            catch
+            {
+                System.Windows.MessageBox.Show("无法打开该文件的位置。",
+                    "方寸", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
         }
 
         public static void RenameFence(Fence fence)
@@ -466,7 +494,134 @@ namespace Fangcun
         }
 
         // 交互看门狗：清理"左键已松却还挂着拖动/捕获"的粘滞态（App 每秒调一次）。
-        public static void WatchdogAll() { foreach (var s in _surfaces) s.Watchdog(); }
+        public static void WatchdogAll()
+        {
+            EnsureNoGhostOverlay();
+            foreach (var s in _surfaces) s.Watchdog();
+        }
+
+        // ---------- 幽灵透明遮罩自愈 ----------
+        // 现象（2026-12-21 定位）：Windows 11 小组件等 WebView2 宿主会以「可见 + 分层 LWA_ALPHA 且 alpha=0」
+        // 的状态悬在桌面(Progman)正上方（实测主屏 1920x1200 的 (48,453)-(1865,1128) 整块下半屏）。
+        // 它肉眼完全不可见，却依然参与命中测试：鼠标落在该区域会被它吃掉，桌面/围栏都收不到消息。
+        // 围栏因拖动/缩放时持有 SetCapture 不受影响，一松手/重启就"假死"，且恰好只在主屏下半屏发作。
+        // 修复：每秒巡检时扫一遍桌面之上的外来顶层窗，命中「不可见分层透明窗 + 与可见围栏相交」就补
+        // WS_EX_TRANSPARENT 让点击穿透；等它恢复正常显示（alpha>0）或不再遮挡时再摘掉。
+        static readonly HashSet<IntPtr> _ghostOverlays = new();
+
+        static void EnsureNoGhostOverlay()
+        {
+            if (_surfaces.Count == 0) return;
+            IntPtr progman = L.FindWindow("Progman", null);
+            if (progman == IntPtr.Zero) return;
+
+            var rects = new List<NativeMethods.RECT>();
+            foreach (var s in _surfaces)
+                if (s.IsVisible && NativeMethods.GetWindowRect(s.Hwnd, out var r)) rects.Add(r);
+
+            var blocking = new HashSet<IntPtr>();
+            if (rects.Count > 0)
+            {
+                uint self = (uint)Environment.ProcessId;
+                L.EnumWindows((h, _) =>
+                {
+                    if (h == progman) return false;                    // 只扫桌面之上的顶层窗
+                    if (blocking.Contains(h) || !OverlapsAnyFence(h, rects)) return true;
+                    if (NativeMethods.GetWindowThreadProcessId(h, out uint pid) == 0 || pid == self) return true;
+                    if (IsGhostOverlay(h)) blocking.Add(h);
+                    return true;
+                }, IntPtr.Zero);
+            }
+
+            foreach (var h in blocking)
+            {
+                if (_ghostOverlays.Contains(h)) continue;
+                int ex = NativeMethods.GetWindowLong(h, L.GWL_EXSTYLE);
+                if ((ex & L.WS_EX_TRANSPARENT) != 0) continue;          // 本来就穿透，不用管
+                NativeMethods.SetWindowLongPtr(h, L.GWL_EXSTYLE, new IntPtr(ex | L.WS_EX_TRANSPARENT));
+                if ((NativeMethods.GetWindowLong(h, L.GWL_EXSTYLE) & L.WS_EX_TRANSPARENT) == 0) continue;
+                _ghostOverlays.Add(h);
+                Log($"[Layered] 检测到不可见透明遮罩挡住围栏，已设为点击穿透：hwnd=0x{h.ToInt64():X} cls={ClassName(h)} '{WindowTitle(h)}'");
+            }
+
+            if (_ghostOverlays.Count > 0)
+            {
+                foreach (var h in _ghostOverlays.Where(x => !blocking.Contains(x)).ToList())
+                {
+                    _ghostOverlays.Remove(h);
+                    if (!NativeMethods.IsWindow(h)) continue;
+                    int ex = NativeMethods.GetWindowLong(h, L.GWL_EXSTYLE);
+                    if ((ex & L.WS_EX_TRANSPARENT) != 0)
+                        NativeMethods.SetWindowLongPtr(h, L.GWL_EXSTYLE, new IntPtr(ex & ~L.WS_EX_TRANSPARENT));
+                    Log($"[Layered] 透明遮罩恢复（不再遮挡围栏或已恢复可见）：hwnd=0x{h.ToInt64():X}");
+                }
+            }
+        }
+
+        static void ReleaseGhostOverlays()
+        {
+            foreach (var h in _ghostOverlays)
+            {
+                try
+                {
+                    if (!NativeMethods.IsWindow(h)) continue;
+                    int ex = NativeMethods.GetWindowLong(h, L.GWL_EXSTYLE);
+                    if ((ex & L.WS_EX_TRANSPARENT) != 0)
+                        NativeMethods.SetWindowLongPtr(h, L.GWL_EXSTYLE, new IntPtr(ex & ~L.WS_EX_TRANSPARENT));
+                }
+                catch { }
+            }
+            _ghostOverlays.Clear();
+        }
+
+        static bool OverlapsAnyFence(IntPtr h, List<NativeMethods.RECT> rects)
+        {
+            if (!NativeMethods.GetWindowRect(h, out var r)) return false;
+            if (r.Right <= r.Left || r.Bottom <= r.Top) return false;
+            foreach (var f in rects)
+                if (r.Left < f.Right && r.Right > f.Left && r.Top < f.Bottom && r.Bottom > f.Top) return true;
+            return false;
+        }
+
+        // 「全透明幽灵窗」判定：可见且未 cloaked + 分层 + LWA_ALPHA 且 alpha==0（肉眼完全不可见）
+        // + 非桌面/任务栏等外壳窗。用 UpdateLayeredWindow 的窗（拿不到 alpha）一律不碰。
+        static bool IsGhostOverlay(IntPtr h)
+        {
+            try
+            {
+                if (!NativeMethods.IsWindowVisible(h) || !L.IsWindowEnabled(h)) return false;
+                if ((NativeMethods.GetWindowLong(h, L.GWL_EXSTYLE) & L.WS_EX_LAYERED) == 0) return false;
+                string cls = ClassName(h);
+                if (cls is "Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd") return false;
+                if (!L.GetLayeredWindowAttributes(h, out _, out byte alpha, out uint flags)) return false;
+                if ((flags & L.LWA_ALPHA) == 0 || alpha != 0) return false;
+                if (L.DwmGetWindowAttribute(h, L.DWMWA_CLOAKED, out int cloaked, sizeof(int)) == 0 && cloaked != 0) return false;
+                return true;
+            }
+            catch { return false; }
+        }
+
+        static string ClassName(IntPtr h)
+        {
+            try
+            {
+                var sb = new StringBuilder(256);
+                L.GetClassName(h, sb, sb.Capacity);
+                return sb.ToString();
+            }
+            catch { return ""; }
+        }
+
+        static string WindowTitle(IntPtr h)
+        {
+            try
+            {
+                var sb = new StringBuilder(256);
+                NativeMethods.GetWindowText(h, sb, sb.Capacity);
+                return sb.ToString();
+            }
+            catch { return ""; }
+        }
 
         // 全局鼠标钩子用：点击落在某个分层围栏之外时清空它的条目选中（分层围栏无激活/焦点事件可依赖）。
         public static void ClearSelectionOutside(int screenX, int screenY)

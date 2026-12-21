@@ -32,8 +32,9 @@
                 <RowDefinition Height="*"/>
             </Grid.RowDefinitions>
 
-            <!-- 标题栏 -->
-            <Grid Grid.Row="0" x:Name="TitleBar" Background="{Binding Style.TitleBarColor, Converter={StaticResource BrushConv}}" Cursor="SizeAll" MinHeight="26">
+            <!-- 标题栏：顶部两角圆角 6（外框圆角 12 - Padding 6），折叠态由代码改为四角全圆 -->
+            <Border Grid.Row="0" x:Name="TitleBar" Background="{Binding Style.TitleBarColor, Converter={StaticResource BrushConv}}" Cursor="SizeAll" MinHeight="26" CornerRadius="6,6,0,0">
+                <Grid>
                 <TextBlock x:Name="TitleText" Text="{Binding Title}"
                            Foreground="{Binding Style.TitleColor, Converter={StaticResource BrushConv}}"
                            FontFamily="{Binding Style.TitleFontFamily}"
@@ -57,7 +58,8 @@
                             Foreground="{Binding Style.TitleColor, Converter={StaticResource BrushConv}}"
                             BorderThickness="0" ToolTip="折叠/展开" Click="BtnCollapse_Click"/>
                 </StackPanel>
-                <Grid.ContextMenu>
+                </Grid>
+                <Border.ContextMenu>
                     <ContextMenu Opened="TitleCtx_Opened">
                         <MenuItem Header="重命名" Click="MenuRename_Click"/>
                         <MenuItem Header="栖窗归集" Click="MenuXichuangGather_Click"/>
@@ -80,8 +82,8 @@
                             <MenuItem x:Name="OverflowEllipsis" Header="省略" Tag="Ellipsis" IsCheckable="True" Click="MenuOverflow_Click"/>
                         </MenuItem>
                         <MenuItem Header="层叠模式">
-                            <MenuItem x:Name="LayerBottom" Header="置底" Tag="Bottom" IsCheckable="True" Click="MenuLayer_Click"/>
-                            <MenuItem x:Name="LayerTop" Header="置顶" Tag="Top" IsCheckable="True" Click="MenuLayer_Click"/>
+                            <MenuItem x:Name="LayerBottom" Header="底部" Tag="Bottom" IsCheckable="True" Click="MenuLayer_Click"/>
+                            <MenuItem x:Name="LayerTop" Header="顶部" Tag="Top" IsCheckable="True" Click="MenuLayer_Click"/>
                             <MenuItem x:Name="LayerWindow" Header="窗口" Tag="Window" IsCheckable="True" Click="MenuLayer_Click"/>
                         </MenuItem>
                         <MenuItem Header="同步模式">
@@ -92,8 +94,8 @@
                         <Separator/>
                         <MenuItem Header="新建围栏" Click="MenuNewFence_Click"/>
                     </ContextMenu>
-                </Grid.ContextMenu>
-            </Grid>
+                </Border.ContextMenu>
+            </Border>
 
             <!-- 条目区 -->
             <ScrollViewer Grid.Row="1" x:Name="Scroller" VerticalScrollBarVisibility="Auto"
