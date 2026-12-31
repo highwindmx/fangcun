@@ -276,6 +276,22 @@ namespace Fangcun
             Refresh();
         }
 
+        // 子窗是否还活着（显示配置变化时桌面壳可能重建，旧子窗被系统随旧宿主销毁）
+        public bool IsWindowAlive => _hwnd != IntPtr.Zero && NativeMethods.IsWindow(_hwnd);
+
+        // 显示器配置变化后重排：移到新的父相对物理像素位置，并按所在屏更新缩放比（DIP↔物理像素）。
+        public void RelocateTo(int x, int y, double scale)
+        {
+            if (_closed || _hwnd == IntPtr.Zero) return;
+            EndInteraction();
+            _scale = scale > 0 ? scale : 1.0;
+            _winX = x; _winY = y;
+            L.MoveWindow(_hwnd, _winX, _winY, Px(_w), Px(_h), false);
+            EnsureDib();                 // 缩放比可能变了，按新像素尺寸重建 DIB
+            Refresh();
+            BumpZ();
+        }
+
         void OnDragHover(bool on)
         {
             if (_dragOver == on) return;

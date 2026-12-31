@@ -913,7 +913,12 @@ namespace Fangcun
                 fence.Y = pwa.Top + 40 + index * 28;
             }
             ClampTo(fence, twa);
-            RememberPlacement(fence, target);
+            // 只有归属屏在场、或尚未建立归属时才写归属。归属屏只是不在场（拔了 HDMI）时，
+            // 这里只是临时借主屏显示，不能改写归属屏，否则 HDMI 插回后没法回到原位。
+            bool homePresent = !string.IsNullOrEmpty(fence.HomeScreenId)
+                && screens.Any(s => s.DeviceName == fence.HomeScreenId);
+            if (homePresent || string.IsNullOrEmpty(fence.HomeScreenId))
+                RememberPlacement(fence, target);
         }
 
         // 把围栏记到某块屏（DIP 相对该屏工作区左上角），并把它设为归属屏。
@@ -997,6 +1002,39 @@ namespace Fangcun
             if (fence.Y < wa.Top) fence.Y = wa.Top + 8;
             if (fence.X + fence.Width > wa.Right) fence.X = wa.Right - fence.Width - 8;
             if (fence.Y + fence.Height > wa.Bottom) fence.Y = wa.Bottom - fence.Height - 8;
+        }
+
+        // 运行期显示器变化（拔 HDMI 等）后的重排：与启动时 EnsureOnScreen 同样的三级回落，
+        // 但【绝不改归属屏】—— 拔掉副屏只是临时借主屏显示，HDMI 插回后靠归属屏那份 Placements 回原位。
+        internal static Screen RelayoutForDisplayChange(Fence fence, int index)
+        {
+            if (fence.Width < 120) fence.Width = 240;
+            if (fence.ExpandedHeight < 80) fence.ExpandedHeight = 320;
+            var screens = Screen.AllScreens;
+
+            // ① 归属屏在场 → 按该屏记录摆回（插回 HDMI / 改分辨率 / 改缩放）
+            if (TryPlaceOn(fence, fence.HomeScreenId, screens))
+                return screens.First(s => s.DeviceName == fence.HomeScreenId);
+
+            // ② 归属屏不在 → 借用在场的屏里已有的记录（不写归属）
+            foreach (var s in screens.OrderBy(s => s.DeviceName, StringComparer.OrdinalIgnoreCase))
+                if (TryPlaceOn(fence, s.DeviceName, screens)) return s;
+
+            // ③ 没有记录 → 按绝对坐标找屏；完全在屏外（HDMI 拔掉后）→ 主屏左上依次错开
+            Screen target = screens.FirstOrDefault(s =>
+                                Dpi.WorkAreaDip(s, Dpi.ScaleOf(s)).Contains((float)fence.X, (float)fence.Y))
+                            ?? Screen.PrimaryScreen!;
+            bool offAll = !screens.Any(s => Dpi.WorkAreaDip(s, Dpi.ScaleOf(s)).IntersectsWith(
+                new RectangleF((float)fence.X, (float)fence.Y, (float)fence.Width, (float)fence.Height)));
+            if (offAll)
+            {
+                var pwa = Dpi.WorkAreaDip(Screen.PrimaryScreen!, Dpi.ScaleOf(Screen.PrimaryScreen!));
+                fence.X = pwa.Left + 40 + index * 28;
+                fence.Y = pwa.Top + 40 + index * 28;
+                target = Screen.PrimaryScreen!;
+            }
+            ClampTo(fence, Dpi.WorkAreaDip(target, Dpi.ScaleOf(target)));
+            return target;
         }
 
         public static void NewFence()

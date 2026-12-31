@@ -7,15 +7,19 @@
 -   **围栏模式**
     
     ![围栏模式](docs/demo-fence.png)
+    
 -   **栖窗模式**
     
     ![栖窗模式](docs/demo-sidebar.png)
+    
 -   **抽屉模式（任务栏右击）**
     
     ![抽屉模式](docs/demo-drawer.png)
+    
 -   **快收模式（资源管理器双击）**
     
     ![快收模式](docs/demo-quickcollect.png)
+    
 
 ## 系统要求
 
@@ -23,9 +27,7 @@
 -   .NET 10 SDK（仅构建需要）
 -   运行时依赖：自包含版无；框架依赖版需 .NET 10 桌面运行时（x64）
 -   Visual Studio 2022（可选，命令行构建亦可）
--   小内存占用：
-  <img width="1200" height="180" alt="SnowShot_2026-12-15_08-57-05" src="https://github.com/user-attachments/assets/662abbcd-6cf1-4b72-92b6-9280f299c083" />
-
+-   小内存占用： ![SnowShot_2026-12-15_08-57-05](https://github.com/user-attachments/assets/662abbcd-6cf1-4b72-92b6-9280f299c083)
 
 ## 构建
 
@@ -48,7 +50,7 @@ tools\publish-release.bat lite     :: 只要框架依赖版
 | 产物 | 体积 | 目标机要求 |
 | --- | --- | --- |
 | dist\Fangcun-win-x64-full.exe | 约 78 MB | 无，双击即跑 |
-| dist\Fangcun-win-x64-lite.exe | 约 0.4 MB | 需装 .NET 10 桌面运行时（Desktop Runtime，x64） |
+| dist\Fangcun-win-x64-lite.exe | 约 0.5 MB | 需装 .NET 10 桌面运行时（Desktop Runtime，x64） |
 
 ## 技术栈
 

@@ -27,6 +27,8 @@ namespace Fangcun
         // 壁纸变更轮询签名（兜底第三方换壁纸不触发系统事件）
         static string? _lastWallpaperSig;
         static System.Windows.Threading.DispatcherTimer? _wallTimer;
+        // 显示器配置变化防抖（拔插 HDMI / 分辨率 / 缩放变化后等系统稳定再重排）
+        static System.Windows.Threading.DispatcherTimer? _displayDebounce;
 
         static string LogPath => Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Fangcun", "fangcun-layered.log");
@@ -55,6 +57,9 @@ namespace Fangcun
 
             InitTip();
             SystemEvents.UserPreferenceChanged += OnUserPrefChanged;
+            // 分层模式必须自己听显示器插拔：围栏是挂在 DefView 上的子窗，系统不会像顶层窗口那样
+            // 帮它搬家，拔掉 HDMI 后它仍停在副屏坐标 → 彻底不可见（FenceWindow 有这段，分层模式漏了）。
+            SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
             StartWallpaperWatch();
 
             foreach (var f in bottomFences)
@@ -108,7 +113,9 @@ namespace Fangcun
             _surfaces.Clear();
             _started = false;
             if (_wallTimer != null) { _wallTimer.Stop(); _wallTimer = null; }
+            if (_displayDebounce != null) { _displayDebounce.Stop(); _displayDebounce = null; }
             SystemEvents.UserPreferenceChanged -= OnUserPrefChanged;
+            SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
             HideToolTip();
             _tipHost?.Dispose(); _tip?.Dispose();
             _tipHost = null; _tip = null;
@@ -635,6 +642,74 @@ namespace Fangcun
             if (e.Category != UserPreferenceCategory.Desktop) return;
             foreach (var s in _surfaces) ApplyWallpaperTint(s.Fence);
             RefreshAll();
+        }
+
+        // ---------- 显示器配置变化（拔/插 HDMI、分辨率、缩放）----------
+        // 事件在系统线程发出，且此刻 Screen.AllScreens / DefView 常常还没稳定 → 切回 UI 线程再延后防抖。
+        static void OnDisplaySettingsChanged(object? sender, EventArgs e)
+        {
+            var d = System.Windows.Application.Current?.Dispatcher;
+            if (d == null) return;
+            d.BeginInvoke(new Action(() =>
+            {
+                if (!_started) return;
+                _displayDebounce?.Stop();
+                _displayDebounce = new System.Windows.Threading.DispatcherTimer(TimeSpan.FromMilliseconds(350),
+                    System.Windows.Threading.DispatcherPriority.Background, (_, _) =>
+                    {
+                        _displayDebounce?.Stop();
+                        RelayoutAfterDisplayChange();
+                    }, d);
+                _displayDebounce.Start();
+            }), System.Windows.Threading.DispatcherPriority.Background);
+        }
+
+        static void RelayoutAfterDisplayChange()
+        {
+            if (!_started) return;
+            try
+            {
+                IntPtr dv = FindDefView();
+                bool hostChanged = dv != IntPtr.Zero && dv != _defView;
+                bool childLost = !hostChanged && _surfaces.Any(s => !s.IsWindowAlive);
+                if (hostChanged || childLost)
+                {
+                    // 桌面壳重建（宿主变化）或子窗被系统销毁 → 旧实例已不可用，整批重建
+                    Log($"[Layered] 显示变化导致宿主失效（hostChanged={hostChanged} childLost={childLost}），重建分层围栏");
+                    ReleaseGhostOverlays();
+                    foreach (var s in _surfaces) s.Dispose();
+                    _surfaces.Clear();
+                    if (dv != IntPtr.Zero) _defView = dv;
+                    if (_defView == IntPtr.Zero) return;
+                    NativeMethods.GetWindowRect(_defView, out var r0);
+                    int bi = 0;
+                    foreach (var f in App.Config.Fences.Where(x => x.LayerMode == LayerMode.Bottom))
+                    {
+                        var scr0 = App.RelayoutForDisplayChange(f, bi++);
+                        double sc0 = Dpi.ScaleOf(scr0);
+                        int px0 = (int)Math.Round(f.X * sc0) - r0.Left;
+                        int py0 = (int)Math.Round(f.Y * sc0) - r0.Top;
+                        var s0 = new FenceSurface(f);
+                        if (s0.Create(_defView, px0, py0, sc0)) { _surfaces.Add(s0); s0.ApplySyncMode(); }
+                    }
+                }
+                else
+                {
+                    NativeMethods.GetWindowRect(_defView, out var dr);
+                    int i = 0;
+                    foreach (var s in _surfaces)
+                    {
+                        var scr = App.RelayoutForDisplayChange(s.Fence, i++);
+                        double sc = Dpi.ScaleOf(scr);
+                        int px = (int)Math.Round(s.Fence.X * sc) - dr.Left;
+                        int py = (int)Math.Round(s.Fence.Y * sc) - dr.Top;
+                        s.RelocateTo(px, py, sc);
+                    }
+                }
+                App.Save();
+                Log("[Layered] 显示器配置变化，分层围栏已重排");
+            }
+            catch (Exception ex) { Log($"[Layered] 显示器变化重排异常: {ex.Message}"); }
         }
 
         // ---------- DefView ----------

@@ -75,6 +75,7 @@ namespace Fangcun
         // 原实现 Compute/ComputeBar/ComputeInk 各自 new Bitmap(整张壁纸)，
         // 4K 壁纸单张约 33MB → 一次自适应重算瞬时分配约 100MB。这里命中时零分配。
         private static System.Drawing.Bitmap? _cachedBmp;
+        private static MemoryStream? _cachedBmpStream; // 与位图同生命周期（GDI+ 要求流存活，失效时一并释放）
         private static string? _cachedBmpKey;
         private static readonly object _bmpLock = new();
 
@@ -90,8 +91,23 @@ namespace Fangcun
                 if (_cachedBmp != null && _cachedBmpKey == key) return _cachedBmp;
                 _cachedBmp?.Dispose();
                 _cachedBmp = null;
+                _cachedBmpStream?.Dispose();
+                _cachedBmpStream = null;
                 _cachedBmpKey = null;
-                try { _cachedBmp = new System.Drawing.Bitmap(path); _cachedBmpKey = key; }
+                try
+                {
+                    // 不用 new Bitmap(path)：GDI+ 会按路径持有文件句柄且不给写共享，
+                    // 动态壁纸（诗慕 current.png）被锁住无法覆写 → 壁纸卡死不轮换，
+                    // mtime 不变 → 缓存永不失效 → 句柄永不释放（互锁）。
+                    // 改为短暂读入内存（允许他人同时写/删），从内存流建位图，不占磁盘句柄。
+                    using var fs = new FileStream(path, FileMode.Open, FileAccess.Read,
+                                                  FileShare.ReadWrite | FileShare.Delete);
+                    var ms = new MemoryStream();
+                    fs.CopyTo(ms);
+                    _cachedBmpStream = ms;
+                    _cachedBmp = new System.Drawing.Bitmap(ms);
+                    _cachedBmpKey = key;
+                }
                 catch { }
                 return _cachedBmp;
             }

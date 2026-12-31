@@ -33,10 +33,47 @@ namespace Fangcun.Xichuang
         /// <summary>打开路径：交给 explorer.exe 转发给 Shell（文件关联、快捷方式、文件夹都适用）。</summary>
         public static void Open(string path)
         {
+            // 带非默认显示方式（最小化/隐藏/最大化）的快捷方式不能经 explorer.exe 转发：
+            // explorer 命令行打开 .lnk 时只用默认显示方式，会丢掉 .lnk 里保存的 ShowCmd
+            // （实测「运行方式=最小化」的快捷方式经 explorer 转发后变成正常窗口；
+            // 目标若是控制台子系统进程——如 uv venv 的 pythonw.exe 实为 CUI 启动器——就会弹出黑窗）。
+            // 这类快捷方式改走隐藏的 cmd `start`：start 调 ShellExecuteEx 会沿用 .lnk 里的 ShowCmd，
+            // cmd 拉起目标后立即退出，目标程序父进程已消失，内存不会算到方寸名下。
+            if (IsShortcut(path))
+            {
+                var t = ResolveShortcut(path);
+                if (t != null && t.ShowCmd != 1 /* SW_SHOWNORMAL */)
+                {
+                    OpenShortcutViaHiddenStart(path);
+                    return;
+                }
+            }
             // explorer.exe 按普通命令行参数解析：路径带空格要加引号；
             // 末尾反斜杠（如 D:\）会转义收尾引号，需要先翻倍。
             string arg = path.EndsWith("\\") ? path + "\\" : path;
             Process.Start(new ProcessStartInfo(ExplorerPath, $"\"{arg}\"") { UseShellExecute = true });
+        }
+
+        private static readonly string CmdPath =
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "cmd.exe");
+
+        /// <summary>
+        /// 经隐藏的 cmd.exe 执行 `start "" "&lt;lnk&gt;"`：cmd 自身用 CREATE_NO_WINDOW 不建控制台，
+        /// start 按快捷方式里保存的 ShowCmd 启动目标；cmd 随即退出，目标脱离方寸进程树。
+        /// </summary>
+        private static void OpenShortcutViaHiddenStart(string lnkPath)
+        {
+            var psi = new ProcessStartInfo(CmdPath)
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+            psi.ArgumentList.Add("/d");
+            psi.ArgumentList.Add("/c");
+            psi.ArgumentList.Add("start");
+            psi.ArgumentList.Add("");        // start 的第一个引号参数是窗口标题，空串占位
+            psi.ArgumentList.Add(lnkPath);
+            Process.Start(psi)?.Dispose();
         }
 
         /// <summary>是否 Windows 快捷方式（.lnk）。</summary>
